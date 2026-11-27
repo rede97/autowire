@@ -1498,7 +1498,7 @@ endmodule
 - **主动跳转**：分支里要主动进入 `catch` 时写 `throw Raise()`，它在当前段结束时跳进最近的 `catch`：这一段里 `throw` 之前的动作和 `catch` 第一段的动作在同一拍执行。内层 `catch` 里再写 `throw Raise()`，就把错误升级给外层。不在任何 `try` 块里的 `throw Raise()` 是编译期错误。平铺展开的子状态机里也可以写，跳到调用点外面最近的 `catch`。
 - **陷阱状态**：写成 `await ALWAYS_0.wait(1)`，复位之外永不离开。
 - **`catch` 的入口**：`catch` 里第一个 `await` 之前的动作，挂在所有出错出口共用的 `enter_<catch 的第一个状态>` 上，与循环开头多前驱的处理一致（§3.6）。
-- **在途工作的清理（决定）**：平铺展开进来的子状态机状态就是区域内的状态，同样受 `Escape` 约束，不需要额外的 `abort` 口。例化的实例是独立进程，不受父级 `Escape` 影响；要它中止，父级通过 channel 发消息。`Caller` 的调用（§5.4）不能写在 `try` 块里：出错出口会把服务实例留在调用中途，下一次调用就会卡住。作者声明的 `Dff` 保持原值，需要复位就在 `catch` 里显式 `set`。在 push / pop 状态经出错出口离开，会在握手前撤掉 `vld` / `rdy`，对端协议是否允许由作者负责（§10）。Future（§6.3）实现后，区域内发起、尚未 join 的 Future 随出错出口放弃，生成器把它们的 `fin` 清零。
+- **在途工作的清理（决定）**：平铺展开进来的子状态机状态就是区域内的状态，同样受 `Escape` 约束，不需要额外的 `abort` 口。例化的实例是独立进程，不受父级 `Escape` 影响；要它中止，父级通过 channel 发消息。`Caller` 的调用（§5.4）不能写在 `try` 块里：出错出口会把服务实例留在调用中途，下一次调用就会卡住。作者声明的 `Dff` 保持原值，需要复位就在 `catch` 里显式 `set`。在 push / pop 状态经出错出口离开，`vld` / `rdy` 在出错条件成立的那一拍就撤掉（生成 `(state_val == S) & !c`），对端不会完成一个状态机没有接收的握手；撤掉 `vld` 是否被对端协议允许由作者负责（§10）。Future（§6.3）实现后，区域内发起、尚未 join 的 Future 随出错出口放弃，生成器把它们的 `fin` 清零。
 - **`IDLE` 由作者写**：顶层状态机的初始状态就是第一个 `await` 的标签，`IDLE`、`FATAL`、`Recovery` 都是作者起的名字，不是保留字。
 - **出错出口与 `leave_S`**：经 `Escape` 离开 S 时执行的是 `catch` 的第一段，不执行 S 后面的段。`leave_S` 表示「这一拍离开 S」，出错出口也算；所以 S 段里的动作只在 S 自己的条件成立时执行，带出错出口的状态，其段动作由 `S_to_T` 一类信号驱动，不会是 `leave_S`（§3.7.1 的 `RUN_to_IDLE`）。
 
@@ -4137,7 +4137,7 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 |---|---|
 | 命令 | `plugin fsm run`，与 `plugin wishbone run` 同为类型 A 插件；`--force` 全部重写，缺省增量写（[cli.md](../cli.md)） |
 | 输出 | `plugins_dir/fsm/<class 名>.sv`（一个 `@FsmGroup` 一个文件），没有共用的模板文件；按 [workspace/toml.md](../workspace/toml.md) 只写 `plugins_dir/<plugin-id>/`。这些文件是分析输入叶子，进分析 filelist |
-| DSL 入口 | `[fsm.<id>] mjs = "<相对工作区的 .mjs>"`，可选 `split = true`：每个模块（连同它的 `<模块名>_pkg` 和 `_wrap`）写成 `<模块名>.sv`，文件头和组注释每个文件一份，组自己的 `@SvEnum` package 仍写在 `<file>.sv`（没有时不生成）；缺省一个组一个文件。所有输出文件名在工作区内不区分大小写唯一；两个源定义同名 class 报错 |
+| DSL 入口 | `[fsm.<id>] mjs = "<相对工作区的 .mjs>"`，可选 `dir = "<相对工作区的目录>"`（只改这个源的输出目录，缺省 `[plugins.fsm] dir`）与 `split = true`：每个模块（连同它的 `<模块名>_pkg` 和 `_wrap`）写成 `<模块名>.sv`，文件头和组注释每个文件一份，组自己的 `@SvEnum` package 仍写在 `<file>.sv`（没有时不生成）；缺省一个组一个文件。所有输出文件名在工作区内不区分大小写唯一；两个源定义同名 class 报错 |
 | import 路径 | 内建名从 `.autowire/dsl/fsm/dsl.mjs` 导入，与 wishbone 一样由 `src/cli/pack.ts` 打包、每次 `plugin fsm run` 重新物化（自愈缓存）；`dsl.mjs` 只含空实现，另带 `dsl.d.ts` 给编辑器补全 |
 | 解析器 | `@babel/parser` 写死版本，懒加载（§8.2） |
 | 生成物登记 | 输出目录加进 `AGENTS.md` 的「Generated and MUST NOT be hand-edited」清单 |

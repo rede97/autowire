@@ -100,12 +100,13 @@ Exception regions
   throw Raise()        at the end of this segment jump into the nearest catch (in a catch:
                        the outer one); its actions and the catch entry share the move
   catch { has no binding; no finally; a Caller call may not sit in a try block
-  Leaving a push / pop state by an escape withdraws vld / rdy before the handshake
+  Leaving a push / pop state by an escape withdraws vld / rdy in that cycle: (state_val == S) & !c
 
 Output
   plugins_dir/fsm/<file>.sv    generated, do not edit (SoT is the .mjs); <file> is the
                                @FsmGroup({ file }) stem, default the class name; [plugins.fsm] dir =
-                               "<workspace-relative dir>" writes there instead (e.g. the RTL tree)
+                               "<workspace-relative dir>" writes there instead (e.g. the RTL tree);
+                               [fsm.<id>] dir = "<dir>" moves that one source only
   every Dff / the state register is an inline always_ff; every always block is named
                                (comb_state, ff_state, ff_<reg>, comb_<push>)
   every if / else branch is written with begin / end

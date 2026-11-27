@@ -2,7 +2,7 @@
 // plugins_dir/fsm/<Group>.sv (docs/state/async-fsm.md §11).
 
 import { mkdir, readFile } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import type { Node } from "@babel/types";
 import { writeIfChanged } from "../../core/write.ts";
 import type { WorkspaceConfig } from "../../workspace.ts";
@@ -229,7 +229,6 @@ export async function generateAll(
 	const norm = (p: string) =>
 		process.platform === "win32" ? p.toLowerCase() : p;
 	const registered = new Set(ws.fsmSources.map((s) => norm(s.mjs)));
-	const dir = ws.fsmDir;
 	const groups = new Map<string, string>();
 	const pkgs = new Map<string, string>();
 	// Every source compiles: @Fsm({ pkg }) parts of one file land in another file's package.
@@ -237,6 +236,7 @@ export async function generateAll(
 		id: string;
 		file: string;
 		split: boolean;
+		dir: string;
 		g: CompiledGroup;
 	}[] = [];
 	for (const s of ws.fsmSources) {
@@ -255,7 +255,13 @@ export async function generateAll(
 				);
 			pkgs.set(p, file);
 		}
-		compiled.push({ id: s.id, file, split: s.split, g });
+		compiled.push({
+			id: s.id,
+			file,
+			split: s.split,
+			dir: s.dir ?? ws.fsmDir,
+			g,
+		});
 	}
 	const parts = compiled.flatMap((c) => c.g.outbound);
 	// --only writes its own files and the files whose packages it feeds.
@@ -265,7 +271,7 @@ export async function generateAll(
 			.flatMap((c) => c.g.outbound.map((p) => p.pkg)),
 	);
 	const outputs: { path: string; text: string }[] = [];
-	for (const { id, file, split, g } of compiled) {
+	for (const { id, file, split, dir, g } of compiled) {
 		const inbound = parts.filter((p) => g.packages.includes(p.pkg));
 		for (const f of g.render(inbound, split)) {
 			// Keyed case-insensitively: Windows and macOS file systems fold case.
@@ -280,7 +286,8 @@ export async function generateAll(
 				outputs.push({ path: join(dir, `${f.stem}.sv`), text: f.sv });
 		}
 	}
-	await mkdir(dir, { recursive: true });
+	for (const d of new Set(outputs.map((o) => dirname(o.path))))
+		await mkdir(d, { recursive: true });
 	const paths: string[] = [];
 	for (const o of outputs)
 		if (await writeIfChanged(o.path, o.text, force)) paths.push(o.path);

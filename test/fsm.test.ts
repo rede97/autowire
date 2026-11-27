@@ -253,6 +253,32 @@ clr({
 	);
 });
 
+test("an escape withdraws a waiting pop / push handshake in the cycle it fires", async () => {
+	const sv = await compileBody(`@Fsm
+async esc_hs({
+  stop = Input(1),
+  q = PopPort(8),
+  s = PushPort(8),
+  v = Dff(8),
+}) {
+  let r;
+  while (true) {
+    try {
+      Escape(stop);
+      TAKE: r = await q.pop();
+      v.set(r);
+      SEND: await s.push(v.val);
+    } catch {
+      HALT: await stop.wait(0);
+    }
+  }
+}`);
+	// A peer that sees rdy / vld while stop holds would complete a transfer the
+	// state machine drops: the escape term gates both ends.
+	expect(sv).toMatch(/assign q_rdy\s+= \(state_val == TAKE\) & !stop;/);
+	expect(sv).toMatch(/assign s_vld\s+= \(state_val == SEND\) & !stop;/);
+});
+
 test("@Fsm({ pkg }) puts the state enum and action struct into another file's @SvEnum package", () => {
 	const ws = mkdtempSync(join(tmpdir(), "aw-fsm-pkg-"));
 	const dsl = 'from "../.autowire/dsl/fsm/dsl.mjs";';
@@ -334,6 +360,18 @@ export class T {}
 		expect(c).not.toContain("module e\n");
 		expect(e).toContain("package e_pkg;");
 		expect(e).toContain("module e\n  import e_pkg::*;\n");
+		// dir = "<rel>": this source writes into its own directory, the others keep [plugins.fsm] dir.
+		toml('split = true\ndir = "rtl/ctl"\n');
+		rmSync(join(out, "c.sv"));
+		rmSync(join(out, "e.sv"));
+		const moved = run();
+		expect(moved.exitCode, moved.stderr.toString()).toBe(0);
+		expect(readFileSync(join(ws, "rtl/ctl/c.sv"), "utf8")).toContain(
+			"module c\n",
+		);
+		expect(existsSync(join(ws, "rtl/ctl/e.sv"))).toBe(true);
+		expect(existsSync(join(out, "c.sv"))).toBe(false);
+		expect(existsSync(join(out, "t_pkg.sv"))).toBe(true);
 		// A second machine with the same prefix collides in the shared package.
 		writeFileSync(
 			join(ws, "fsm/ctl.mjs"),

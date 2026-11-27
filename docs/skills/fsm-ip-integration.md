@@ -26,6 +26,9 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 - **一个 package 装全部编码**：每台状态机写 `@Fsm({ pkg: "dphy_rdi_fsm_pkg", statePrefix: "SM" })`，状态 enum 和 `action_t` 都进这个 package，TB、手写叶子和其他工具只 import 它一个。共用 package 时 `statePrefix` 必写（`SM_` / `LM_` / `PM_` / `CLK_`），否则 `IDLE` 这类名字重名，编译报错。
 - **手写的定义 package 可以删掉**：原 `dphy_rdi_def_pkg` 的 enum 全部改成 `@SvEnum`。`@SvEnum` 只生成 enum，不生成 `localparam`：要个数时在用到的模块里由最后一个成员算（`localparam int unsigned RDI_INTR_NUM = int'(RDI_INTR_ACT_PEER_REQ) + 1;`）；TB 需要的别名在 TB 里定义（`localparam logic [3:0] RDI_REQ_NOP = RDI_RESET;`）。
 - **filelist 顺序**：package 文件在最前，然后是各状态机文件。拆分（`split`）或改 `file` 之后，旧的 `.sv` 不会自动删除：手动删掉，并同步 filelist。
+- **不同 IP 的状态机放进各自的 RTL 目录**：`[fsm.<id>] dir = "vmod/<ip>/fsm"` 只改这一个源的输出目录，其余源仍写 `[plugins.fsm] dir`（例：sideband reg access agent 写到 `vmod/phy_misc/utility/sb_eng/fsm/`，RDI 写到 `vmod/dphy_rdi/fsm/`）。
+- **总线口写成 `@FsmPort`**：Wishbone master 是 `this.o_wb = PushPort({ adr, dat, sel, we })` 加 `this.i_wb_dat = Input(32)`，`async read(a, s)` / `async write(a, d, s)` 各一个 push 状态。口名 `<x>_o_wb_*` / `<x>_i_wb_dat` 与 wishbone 插件的 master 口一致；connect 里把 `_o_wb_vld` 同时接到 `cyc` 和 `stb`，`_o_wb_rdy` 接 `_i_wb_ack`。
+- **算术和位拼接写进手写 SV package**：地址译码、高 dword 地址、completion 组包写成 `SvFunction`（DSL 没有算术）；Dff 的值在表达式里写 `x.val`。
 
 ## 3. 和连线器、regfile 对接
 
@@ -74,3 +77,4 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 | IP 仓库里重新生成结果和开发版不同 | `tools/autowire/autowire.js` 没重建 |
 | 软件写 RWW 寄存器后 helper 拥有的字段被清掉 | 总线写覆盖整个寄存器；软件读-改-写 |
 | 改了 DSL 动作，外部依赖的 `action.*` 成员消失 | 只依赖 `enter_<S>`（`exportAction` / `exportState` 会强制生成），不依赖 `leave_*` / `A_to_B` / `keep_*` |
+| 开关关掉的那一拍仍收进一条请求 | 旧版生成器在 `Escape` 生效那一拍仍拉着 push / pop 的 vld / rdy；现在生成 `(state_val == S) & !c`，重新生成即可 |

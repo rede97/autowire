@@ -21,10 +21,14 @@ export class Src {
 		);
 	}
 
-	/** Source text of a node, whitespace runs collapsed (for SV comments). */
+	/** Source text of a node on one line (for SV comments): whitespace runs collapsed,
+	 *  the line breaks of a wrapped call and its trailing comma dropped. */
 	textOf(node: Node): string {
 		return this.text
 			.slice(node.start ?? 0, node.end ?? 0)
+			.replace(/,\s*([)\]}])/g, "$1")
+			.replace(/([([])\s+/g, "$1")
+			.replace(/\s+([)\]])/g, "$1")
 			.replace(/\s+/g, " ")
 			.trim();
 	}

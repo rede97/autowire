@@ -302,10 +302,30 @@ type Drv =
 	| { k: "asg"; lhs: string; rhs: string; c?: string }
 	| { k: "raw"; lines: string[] };
 
-/** A push / pop end this module drives from its waiting states (§6.2). */
+/** `!c` written without a double negation. */
+function notSv(c: string): string {
+	if (/^!\w+$/.test(c)) return c.slice(1);
+	return /^\w+$/.test(c) ? `!${c}` : `!(${c})`;
+}
+
+/** A push / pop end this module drives from its waiting states (§6.2). An escape
+ *  that leaves the state withdraws vld / rdy in that very cycle, so the peer never
+ *  completes a handshake the state machine does not take (§3.7). */
 function hsDrivers(p: HsPort): Drv[] {
 	if (p.sites.length === 0 || p.byInst) return [];
-	const dec = p.sites.map((s) => `state_val == ${s.state.member}`);
+	const stay = p.sites.map((s) => {
+		const esc = s.state.escapes.map((e) => svText(e.cond));
+		return esc.length === 0
+			? undefined
+			: notSv(
+					esc.length === 1 ? (esc[0] as string) : esc.map(paren).join(" | "),
+				);
+	});
+	const dec = p.sites.map((s, i) => {
+		const d = `state_val == ${s.state.member}`;
+		const k = stay[i];
+		return k === undefined ? d : `(${d}) & ${paren(k)}`;
+	});
 	const held =
 		dec.length === 1 ? (dec[0] as string) : dec.map(paren).join(" | ");
 	const c = [...new Set(p.sites.map((s) => s.text))].join(" / ");
@@ -333,7 +353,7 @@ function hsDrivers(p: HsPort): Drv[] {
 		xs.length === 1 ? xs[0] : `{${xs.join(", ")}}`;
 	const row = (i: number) => {
 		const s = [
-			`${cat(lhs)} = ${cat(["1'b1", ...plain.map((x) => x.vals[i] as string)])};`,
+			`${cat(lhs)} = ${cat([stay[i] ?? "1'b1", ...plain.map((x) => x.vals[i] as string)])};`,
 			...enums.map((x) => `${x.lhs} = ${x.vals[i]};`),
 		];
 		return s.length === 1 ? (s[0] as string) : `begin ${s.join(" ")} end`;

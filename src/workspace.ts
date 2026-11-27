@@ -662,6 +662,8 @@ export interface FsmSource {
 	mjs: string;
 	/** split = true: one .sv per module (with its wrapper) instead of one per group. */
 	split: boolean;
+	/** dir = "<rel>": absolute output directory of this source; null uses [plugins.fsm] dir. */
+	dir: string | null;
 }
 
 function parseFsmSources(
@@ -676,16 +678,34 @@ function parseFsmSources(
 			throw new Error(
 				`autowire.toml: [fsm.${id}] mjs= is required (path to the DSL .mjs)`,
 			);
-		const extra = Object.keys(raw).filter((k) => k !== "mjs" && k !== "split");
+		const extra = Object.keys(raw).filter(
+			(k) => k !== "mjs" && k !== "split" && k !== "dir",
+		);
 		if (extra.length > 0)
 			throw new Error(
-				`autowire.toml: [fsm.${id}] unknown key ${extra.join(", ")} (only mjs=, split=)`,
+				`autowire.toml: [fsm.${id}] unknown key ${extra.join(", ")} (only mjs=, split=, dir=)`,
 			);
 		if (raw.split !== undefined && typeof raw.split !== "boolean")
 			throw new Error(
 				`autowire.toml: [fsm.${id}] split= is true (one .sv per module) or false`,
 			);
-		out.push({ id, mjs: rel(raw.mjs), split: raw.split === true });
+		const dir = raw.dir;
+		if (
+			dir !== undefined &&
+			(typeof dir !== "string" ||
+				dir.length === 0 ||
+				isAbsolute(dir) ||
+				/^[A-Za-z]:[\\/]/.test(dir))
+		)
+			throw new Error(
+				`autowire.toml: [fsm.${id}] dir= must be a non-empty workspace-relative path`,
+			);
+		out.push({
+			id,
+			mjs: rel(raw.mjs),
+			split: raw.split === true,
+			dir: typeof dir === "string" ? rel(dir) : null,
+		});
 	}
 	out.sort((a, b) => a.id.localeCompare(b.id));
 	return out;
