@@ -805,19 +805,24 @@ export class BodyCompiler {
 		for (; i < list.length; i++) {
 			const e = escapeCall(list[i], this.unit.builtins);
 			if (!e) break;
-			const c = e.arguments[0];
+			const [c, n] = e.arguments;
 			if (
-				e.arguments.length !== 1 ||
+				e.arguments.length > 2 ||
 				!c ||
 				c.type === "SpreadElement" ||
-				c.type === "ArgumentPlaceholder"
+				c.type === "ArgumentPlaceholder" ||
+				(n !== undefined && n.type !== "StringLiteral")
 			)
-				return src.fail(e, "Escape(c) takes one condition");
+				return src.fail(
+					e,
+					'Escape(c) or Escape(c, "name") takes one condition and an optional name',
+				);
+			if (n) checkSvId(src, n, `esc_${n.value}`, "Escape name");
 			const [cond, needs] = this.cond(c as Expression);
 			if (needs.length > 0) src.fail(c, LET_LATE);
 			if (typeof cond === "boolean")
 				return src.fail(c, "the Escape condition is a constant");
-			escapes.push({ cond, to: handler, node: e });
+			escapes.push({ cond, to: handler, node: e, name: n?.value });
 		}
 		this.regions.push({ escapes, handler });
 		try {

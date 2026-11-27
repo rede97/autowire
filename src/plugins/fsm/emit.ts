@@ -11,6 +11,8 @@ import type {
 	Fsm,
 	HsPort,
 	Signal,
+	State,
+	Sv,
 	Tree,
 	Ty,
 } from "./model.ts";
@@ -308,18 +310,54 @@ function notSv(c: string): string {
 	return /^\w+$/.test(c) ? `!${c}` : `!(${c})`;
 }
 
+/** The escape gate of a waiting state: its escape conditions or-ed, none when the
+ *  state is in no try block (§3.7). */
+function escOf(s: State): string | undefined {
+	const esc = s.escapes.map((e) => svText(e.cond));
+	if (esc.length === 0) return undefined;
+	return esc.length === 1 ? (esc[0] as string) : esc.map(paren).join(" | ");
+}
+
+/** One wire per distinct escape gate of the waiting handshakes that is more than a
+ *  plain or negated signal, so every vld / rdy line names the gate instead of
+ *  repeating the expression. The innermost Escape stands for the gate: the wire is
+ *  esc_<name> for `Escape(c, "name")`, else esc_<c> when that c is one signal,
+ *  else esc_<n>; a name taken by another gate gets _1, _2, ... (§3.7). */
+function escWires(f: Fsm): Map<string, string> {
+	const m = new Map<string, string>();
+	const taken = new Set<string>();
+	let unnamed = 0;
+	const ends = f.chans.flatMap((c) => [c.tx, c.rx]);
+	for (const p of [...f.ports, ...ends]) {
+		if ((p.k !== "push" && p.k !== "pop") || p.byInst) continue;
+		for (const s of p.sites) {
+			const e = escOf(s.state);
+			if (e === undefined || /^!?\w+$/.test(e) || m.has(e)) continue;
+			const inner = s.state.escapes.at(-1);
+			const cond = inner ? svText(inner.cond) : "";
+			const base = inner?.name
+				? `esc_${inner.name}`
+				: /^\w+$/.test(cond)
+					? `esc_${cond}`
+					: undefined;
+			let name = base;
+			for (let i = 1; name === undefined || taken.has(name); i++)
+				name = base === undefined ? `esc_${unnamed++}` : `${base}_${i}`;
+			taken.add(name);
+			m.set(e, name);
+		}
+	}
+	return m;
+}
+
 /** A push / pop end this module drives from its waiting states (§6.2). An escape
  *  that leaves the state withdraws vld / rdy in that very cycle, so the peer never
  *  completes a handshake the state machine does not take (§3.7). */
-function hsDrivers(p: HsPort): Drv[] {
+function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 	if (p.sites.length === 0 || p.byInst) return [];
 	const stay = p.sites.map((s) => {
-		const esc = s.state.escapes.map((e) => svText(e.cond));
-		return esc.length === 0
-			? undefined
-			: notSv(
-					esc.length === 1 ? (esc[0] as string) : esc.map(paren).join(" | "),
-				);
+		const e = escOf(s.state);
+		return e === undefined ? undefined : notSv(esc.get(e) ?? e);
 	});
 	const dec = p.sites.map((s, i) => {
 		const d = `state_val == ${s.state.member}`;
@@ -378,7 +416,7 @@ function hsDrivers(p: HsPort): Drv[] {
 	];
 }
 
-function drivers(f: Fsm): string[] {
+function drivers(f: Fsm, esc: Map<string, string>): string[] {
 	const items: Drv[] = [];
 	const texts = (sites: Action[]) =>
 		[...new Set(sites.map((a) => a.text))].join(" / ");
@@ -399,7 +437,7 @@ function drivers(f: Fsm): string[] {
 							c: texts(p.sites),
 						},
 			);
-		if (p.k === "push" || p.k === "pop") items.push(...hsDrivers(p));
+		if (p.k === "push" || p.k === "pop") items.push(...hsDrivers(p, esc));
 		if (p.k !== "dff") continue;
 		if (p.place === "external") {
 			if (caseSelect(p, p.sites, true, true)) {
@@ -602,9 +640,11 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		...f.wires.map((w): [Ty, string] => [w, w.name]),
 		...f.privateDffs.map((d): [Ty, string] => [d, valName(d)]),
 	];
-	const narrow = data
-		.filter(([t]) => t.width === 1 && !t.enum)
-		.map(([, name]) => name);
+	const esc = escWires(f);
+	const narrow = [
+		...data.filter(([t]) => t.width === 1 && !t.enum).map(([, name]) => name),
+		...esc.values(),
+	];
 	const decls: [string, string][] = [[st, "state_val, state_next"]];
 	if (order.length > 0) decls.push([`${n}_action_t`, "action"]);
 	if (narrow.length > 0) decls.push(["logic", narrow.join(", ")]);
@@ -614,10 +654,70 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	const tw = Math.max(...decls.map(([t]) => t.length));
 	for (const [t, names] of decls) out.push(`  ${t.padEnd(tw)} ${names};`);
 	out.push("");
-	if (f.wires.length > 0) {
-		const w = Math.max(...f.wires.map((x) => x.name.length));
-		for (const x of f.wires)
+	// A const whose value is a ?: chain of two or more conditions (the else arm is
+	// another ?:) is one if / else if per condition.
+	const chainOf = (e: Sv): { c: Sv; v: Sv }[] => {
+		const arms: { c: Sv; v: Sv }[] = [];
+		let t = e;
+		while (t.k === "tern") {
+			arms.push({ c: t.c, v: t.a });
+			t = t.b;
+		}
+		return arms.length >= 2 ? [...arms, { c: t, v: t }] : [];
+	};
+	const plainWires = f.wires.filter(
+		(x) => x.sv.k !== "sel" && chainOf(x.sv).length === 0,
+	);
+	if (plainWires.length > 0) {
+		const w = Math.max(...plainWires.map((x) => x.name.length));
+		for (const x of plainWires)
 			out.push(`  assign ${x.name.padEnd(w)} = ${svText(x.sv)};`);
+		out.push("");
+	}
+	// A Select const is one case on its selector (§2.1).
+	for (const x of f.wires) {
+		const e = x.sv;
+		if (e.k !== "sel") continue;
+		const rows = [
+			...e.arms.map((a) => [`${svText(a.key)}:`, svText(a.v)]),
+			["default:", svText(e.dflt)],
+		];
+		const kw = Math.max(...rows.map(([k]) => (k as string).length));
+		out.push(
+			`  always_comb begin : comb_${x.name}`,
+			`    case (${svText(e.sel)})`,
+			...rows.map(
+				([k, v]) => `      ${(k as string).padEnd(kw)} ${x.name} = ${v};`,
+			),
+			"    endcase",
+			"  end",
+			"",
+		);
+	}
+	for (const x of f.wires) {
+		const arms = chainOf(x.sv);
+		if (arms.length === 0) continue;
+		const rows = arms.map((a, i) =>
+			i === arms.length - 1
+				? ["else", svText(a.v)]
+				: [`${i === 0 ? "if" : "else if"} (${svText(a.c)})`, svText(a.v)],
+		);
+		const kw = Math.max(...rows.map(([k]) => (k as string).length));
+		out.push(
+			`  always_comb begin : comb_${x.name}`,
+			...rows.map(
+				([k, v]) => `    ${(k as string).padEnd(kw)} ${x.name} = ${v};`,
+			),
+			"  end",
+			"",
+		);
+	}
+	if (esc.size > 0) {
+		const w = Math.max(...[...esc.values()].map((x) => x.length));
+		out.push(
+			"  // escape gates: a waiting vld / rdy is withdrawn while its gate holds",
+		);
+		for (const [e, x] of esc) out.push(`  assign ${x.padEnd(w)} = ${e};`);
 		out.push("");
 	}
 	out.push(...comb, "");
@@ -634,7 +734,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 			);
 		out.push("  );", "");
 	}
-	const dr = drivers(f);
+	const dr = drivers(f, esc);
 	out.push(...dr);
 	if (f.options.exportState) {
 		if (dr.length > 0) out.push("");

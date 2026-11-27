@@ -38,6 +38,7 @@ const BUILTINS: Record<string, true> = {
 	Input: true,
 	Output: true,
 	Const: true,
+	Select: true,
 	Dff: true,
 	PushPort: true,
 	PopPort: true,
@@ -466,7 +467,7 @@ function fsmOptions(
 }
 
 /** Names the generator owns; an author name must not take them (comb_ / ff_ name the
- *  always blocks). */
+ *  always blocks, esc_ the escape gate wires). */
 export function reservedName(name: string): boolean {
 	return (
 		name === "clk" ||
@@ -476,7 +477,8 @@ export function reservedName(name: string): boolean {
 		name === "action_o" ||
 		name.startsWith("comb_") ||
 		name.startsWith("ff_") ||
-		name.startsWith("fn_")
+		name.startsWith("fn_") ||
+		name.startsWith("esc_")
 	);
 }
 

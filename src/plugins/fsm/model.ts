@@ -10,7 +10,9 @@ export type Sv =
 	| { k: "bin"; op: string; l: Sv; r: Sv }
 	| { k: "tern"; c: Sv; a: Sv; b: Sv }
 	/** User SV function call `pkg::fn(args)` (§2.3). */
-	| { k: "call"; fn: string; args: Sv[] };
+	| { k: "call"; fn: string; args: Sv[] }
+	/** `Select(sel, { KEY: v, ... }, dflt)`: a `case (sel)` (§2.1); inline it reads as a ?: chain. */
+	| { k: "sel"; sel: Sv; arms: { key: Sv; v: Sv }[]; dflt: Sv };
 
 /** Source position path: code inlined from a sub-FSM sorts at its call site. */
 export type Key = number[];
@@ -289,6 +291,8 @@ export interface EscapeExit {
 	/** First segment of the catch block. */
 	to: CNode;
 	node: Node;
+	/** `Escape(c, "name")`: names the escape gate wire `esc_<name>` (§3.7). */
+	name?: string;
 }
 
 /** Control-flow graph built from the method body. */

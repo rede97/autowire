@@ -279,6 +279,138 @@ async esc_hs({
 	expect(sv).toMatch(/assign s_vld\s+= \(state_val == SEND\) & !stop;/);
 });
 
+test("a compound escape gate is one wire named after its innermost Escape", async () => {
+	const sv = await compileBody(`@Fsm
+async esc_wire({
+  off = Input(1),
+  err = Input(1),
+  go = Input(1),
+  q = PopPort(8),
+  s = PushPort(8),
+  v = Dff(8),
+}) {
+  let r;
+  while (true) {
+    try {
+      Escape(off);
+      try {
+        Escape(err & go, "recover");
+        TAKE: r = await q.pop();
+        v.set(r);
+      } catch {
+        CLR: await err.wait(0);
+      }
+      try {
+        Escape(err);
+        SEND: await s.push(v.val);
+        PEND: await s.push(v.val);
+      } catch {
+        CLR2: await err.wait(0);
+      }
+    } catch {
+      HALT: await off.wait(0);
+    }
+  }
+}`);
+	// Named: esc_<name>; unnamed one-signal innermost Escape: esc_<signal>.
+	expect(sv).toMatch(/assign esc_recover\s+= off \| \(err & go\);/);
+	expect(sv).toMatch(/assign esc_err\s+= off \| err;/);
+	expect(sv).toMatch(/assign q_rdy\s+= \(state_val == TAKE\) & !esc_recover;/);
+	expect(sv).toContain("(state_val == SEND) & !esc_err");
+	expect(sv).not.toContain("& !(off | err)");
+	expect(sv).toMatch(/^\s*logic\b[^;]*\besc_recover\b/m);
+});
+
+test('Escape(c, "name") rejects a name that is not an SV identifier', async () => {
+	const err = await compileBody(`@Fsm
+async esc_bad({
+  off = Input(1),
+  q = PopPort(8),
+  v = Dff(8),
+}) {
+  let r;
+  while (true) {
+    try {
+      Escape(off, "a-b");
+      TAKE: r = await q.pop();
+      v.set(r);
+    } catch {
+      HALT: await off.wait(0);
+    }
+  }
+}`).then(
+		() => "",
+		(e: Error) => e.message,
+	);
+	expect(err).toContain("is not a valid SystemVerilog identifier");
+});
+
+test("Select is one case on its selector: an enum const, and inline a ?: chain", async () => {
+	const sv =
+		await compileText(`@SvEnum({ pkg: "t_pkg", name: "code_e", prefix: "C" })
+class Code { static A = 0; static B = 1; static C = 2; }
+@FsmGroup
+class G {
+  @Fsm
+  async sel_ctl({
+    code = Input(Code),
+    a = Input(1),
+    b = Input(1),
+    n = Input(2),
+    go = Output(1),
+    hit = Output(1),
+  }) {
+    const peer = Select(code, { A: a, C: b }, 0);
+    while (true) {
+      IDLE: await a.wait(1);
+      if (peer) go.pulse(1);
+      if (Select(n, { 1: a, 3: b }, ALWAYS_0)) hit.pulse(1);
+    }
+  }
+}
+`);
+	expect(sv).toContain(
+		[
+			"  always_comb begin : comb_peer",
+			"    case (code)",
+			"      t_pkg::C_A: peer = a;",
+			"      t_pkg::C_C: peer = b;",
+			"      default:    peer = 1'b0;",
+			"    endcase",
+			"  end",
+		].join("\n"),
+	);
+	expect(sv).toContain("(n == 2'h1) ? a : ((n == 2'h3) ? b : 1'b0)");
+});
+
+test("a const ?: chain of two or more conditions is one if / else if per condition", async () => {
+	const sv = await compileBody(`@Fsm
+async chain_ctl({
+  a = Input(1),
+  b = Input(1),
+  x = Input(4),
+  y = Input(4),
+  o = Output(4),
+}) {
+  const pick = a ? x : b ? y : 0;
+  const one = a ? x : y;
+  while (true) {
+    IDLE: await a.wait(1);
+    o.pulse(pick | one);
+  }
+}`);
+	expect(sv).toContain(
+		[
+			"  always_comb begin : comb_pick",
+			"    if (a)      pick = x;",
+			"    else if (b) pick = y;",
+			"    else        pick = 4'h0;",
+			"  end",
+		].join("\n"),
+	);
+	expect(sv).toMatch(/assign one\s+= a \? x : y;/);
+});
+
 test("@Fsm({ pkg }) puts the state enum and action struct into another file's @SvEnum package", () => {
 	const ws = mkdtempSync(join(tmpdir(), "aw-fsm-pkg-"));
 	const dsl = 'from "../.autowire/dsl/fsm/dsl.mjs";';

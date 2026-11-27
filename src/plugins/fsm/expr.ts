@@ -37,17 +37,32 @@ const ASSOC: Record<string, true> = {
 	"||": true,
 };
 
+/** `(sel == k0) ? v0 : (sel == k1) ? v1 : dflt`: a Select written inline. */
+function selTern(e: Sv & { k: "sel" }): Sv {
+	return e.arms.reduceRight<Sv>(
+		(b, a) => ({
+			k: "tern",
+			c: { k: "bin", op: "==", l: e.sel, r: a.key },
+			a: a.v,
+			b,
+		}),
+		e.dflt,
+	);
+}
+
 /** Associative chains of one operator print flat; any other nesting is parenthesized. */
 export function svText(e: Sv): string {
+	if (e.k === "sel") return svText(selTern(e));
+	const nested = (c: Sv) => c.k === "tern" || c.k === "sel";
 	const wrap = (c: Sv) =>
-		c.k === "bin" || c.k === "tern" ? `(${svText(c)})` : svText(c);
+		c.k === "bin" || nested(c) ? `(${svText(c)})` : svText(c);
 	if (e.k === "atom") return e.text;
 	if (e.k === "call") return `${e.fn}(${e.args.map(svText).join(", ")})`;
 	if (e.k === "un") return `${e.op}${wrap(e.arg)}`;
 	if (e.k === "tern")
-		return `${wrap(e.c)} ? ${e.a.k === "tern" ? wrap(e.a) : svText(e.a)} : ${e.b.k === "tern" ? wrap(e.b) : svText(e.b)}`;
+		return `${wrap(e.c)} ? ${nested(e.a) ? wrap(e.a) : svText(e.a)} : ${nested(e.b) ? wrap(e.b) : svText(e.b)}`;
 	const side = (c: Sv) =>
-		(c.k === "bin" && !(c.op === e.op && ASSOC[e.op])) || c.k === "tern"
+		(c.k === "bin" && !(c.op === e.op && ASSOC[e.op])) || nested(c)
 			? `(${svText(c)})`
 			: svText(c);
 	return `${side(e.l)} ${e.op} ${side(e.r)}`;
@@ -227,7 +242,7 @@ function evalVal(cx: ExprCx, node: Expression, hint?: number): Val {
 		case "AwaitExpression":
 			return src.fail(node, AWAIT_IS_STATE);
 		case "CallExpression":
-			return call(cx, node);
+			return call(cx, node, hint);
 		case "UnaryExpression": {
 			if (node.operator !== "!" && node.operator !== "~")
 				src.fail(node, `operator ${node.operator} is not supported (§2.1)`);
@@ -371,7 +386,11 @@ function bindingSig(cx: ExprCx, b: Binding, name: string, node: Node): Sig {
 	}
 }
 
-function call(cx: ExprCx, node: Expression & { type: "CallExpression" }): Sig {
+function call(
+	cx: ExprCx,
+	node: Expression & { type: "CallExpression" },
+	hint?: number,
+): Sig {
 	const src: Src = cx.src;
 	if (
 		node.callee.type === "Identifier" &&
@@ -383,6 +402,11 @@ function call(cx: ExprCx, node: Expression & { type: "CallExpression" }): Sig {
 		const width = widthLit(src, w);
 		return sized(src, v as Node, intLit(src, v, "Const value"), width);
 	}
+	if (
+		node.callee.type === "Identifier" &&
+		cx.builtin(node.callee.name) === "Select"
+	)
+		return select(cx, node, hint);
 	const callee = node.callee;
 	if (
 		callee.type === "MemberExpression" &&
@@ -438,6 +462,97 @@ function call(cx: ExprCx, node: Expression & { type: "CallExpression" }): Sig {
 		};
 	}
 	return cx.macro(node) ?? src.fail(node, "unsupported call in an expression");
+}
+
+/** `Select(sel, { KEY: v, ... }, dflt)` (§2.1): keys are members of sel's enum, or
+ *  integer literals when sel is a plain signal; the values and dflt share one type. */
+function select(
+	cx: ExprCx,
+	node: Expression & { type: "CallExpression" },
+	hint?: number,
+): Sig {
+	const src: Src = cx.src;
+	const [s, m, d] = node.arguments;
+	if (
+		node.arguments.length !== 3 ||
+		s?.type === "SpreadElement" ||
+		s?.type === "ArgumentPlaceholder" ||
+		m?.type !== "ObjectExpression" ||
+		d?.type === "SpreadElement" ||
+		d?.type === "ArgumentPlaceholder" ||
+		!d
+	)
+		return src.fail(
+			node,
+			"Select(sel, { KEY: value, ... }, default) takes a selector, an object literal and a default",
+		);
+	const sel = evalVal(cx, s as Expression);
+	if (isLit(sel))
+		return src.fail(s, "the Select selector is a signal, not a number");
+	const keys = new Set<string>();
+	const arms: { key: Sv; node: Expression }[] = [];
+	for (const p of m.properties) {
+		if (p.type !== "ObjectProperty" || p.computed)
+			return src.fail(p, "a Select arm is KEY: value");
+		const k = p.key;
+		let key: Sig;
+		if (sel.enum) {
+			if (k.type !== "Identifier")
+				return src.fail(k, `a Select key is a ${sel.enum.cls} member name`);
+			const mem = sel.enum.members.get(k.name);
+			if (!mem)
+				return src.fail(
+					k,
+					`${sel.enum.cls} has no member ${k.name} (${[...sel.enum.members.keys()].join(", ")})`,
+				);
+			key = { sv: atom(`${sel.enum.pkg}::${mem.sv}`), width: sel.width };
+		} else {
+			if (k.type !== "NumericLiteral")
+				return src.fail(
+					k,
+					"a Select key of a plain selector is an integer literal",
+				);
+			key = sized(src, k, intLit(src, k, "Select key"), sel.width);
+		}
+		const t = svText(key.sv);
+		if (keys.has(t)) src.fail(k, `Select key ${t} appears twice`);
+		keys.add(t);
+		arms.push({ key: key.sv, node: p.value as Expression });
+	}
+	if (arms.length === 0)
+		src.fail(m, "Select needs at least one KEY: value arm");
+	const vals = [...arms.map((a) => a.node), d as Expression].map((n) => ({
+		n,
+		v: evalVal(cx, n, hint),
+	}));
+	const typed = vals.find((x) => !isLit(x.v))?.v as Sig | undefined;
+	if (!typed && hint === undefined)
+		src.fail(
+			node,
+			"every Select value is a bare number; write Const(N, v) for one of them",
+		);
+	const width = typed ? typed.width : (hint as number);
+	const sigs = vals.map(({ n, v }) => {
+		const x = isLit(v) ? sized(src, v.node, v.lit, width) : v;
+		if (x.width !== width)
+			src.fail(n, `width mismatch: ${width} vs ${x.width} bits`);
+		if (x.enum !== typed?.enum)
+			src.fail(
+				n,
+				"every Select value is a value of the same enum, or none is (§2.8)",
+			);
+		return x;
+	});
+	return {
+		sv: {
+			k: "sel",
+			sel: sel.sv,
+			arms: arms.map((a, i) => ({ key: a.key, v: (sigs[i] as Sig).sv })),
+			dflt: (sigs[sigs.length - 1] as Sig).sv,
+		},
+		width,
+		enum: typed?.enum,
+	};
 }
 
 type MethodCall = Expression & {

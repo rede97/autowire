@@ -88,6 +88,13 @@ export declare function Fsm(
 export declare function Input(width: Width): Signal;
 export declare function Output(width: Width): OutputPort;
 export declare function Const(width: number, value: number): Signal;
+/** `Select(sel, { KEY: v, ... }, dflt)`: one `case (sel)`; keys are members of sel's
+ *  enum, or integer literals for a plain selector (§2.1). */
+export declare function Select(
+	sel: Signal,
+	arms: Record<string | number, Signal | number>,
+	dflt: Signal | number,
+): Signal;
 export declare function Dff(
 	width: Width,
 	options?: { reset?: number | Signal; external?: boolean },
@@ -115,7 +122,8 @@ export declare function SvFunction(sig: {
 	args: Record<string, number>;
 	ret: number;
 }): unknown;
-export declare function Escape(cond: Signal): void;
+/** `Escape(c)` / `Escape(c, "name")`: the name labels the escape gate wire `esc_<name>` (§3.7). */
+export declare function Escape(cond: Signal, name?: string): void;
 export declare function Raise(): Error;
 /** `@SvEnum({ pkg: "my_pkg" }) class Op { static IDLE = 0; static GO = 1; }`: the
  *  members become `my_pkg::OP_IDLE` ... of `typedef enum ... op_e` (§2.8). */

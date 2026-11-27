@@ -34,6 +34,7 @@ export function Fsm(target) {
 export const Input = signal;
 export const Output = signal;
 export const Const = signal;
+export const Select = signal;
 export const Dff = signal;
 export const PushPort = signal;
 export const PopPort = signal;

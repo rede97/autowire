@@ -2,9 +2,16 @@
 
 版本号和 GitHub Release 说明以本文件最上面一条 `## [x.y.z] - YYYY-MM-DD` 为准。`package.json` 的 `version` 必须和它相同。`hdxml` 是独立项目（[`rede97/hdxml`](https://github.com/rede97/hdxml)），用自己的版本，本文件只记录 `hdxml-version.txt` 钉的版本变化。
 
-## [2.9.11] - 2026-12-08
+## [2.9.12] - 2026-12-08
 
 - **文档**：修正 Wishbone regfile `Block` 下直接 Field 的自动 Cell 布局说明，明确直接 Field 之间不共享自动 Cell，旁路端口按分片导出，并区分布局容器与总线地址 Region。
+
+## [2.9.11] - 2026-11-27
+
+- **fsm `Select(sel, { KEY: v, ... }, dflt)`**：按同一个选择信号多选一。`sel` 是 `@SvEnum` 类型时键写成员名，普通信号时键写整数字面量。`const x = Select(...)` 生成 `always_comb begin : comb_x` 里的一个 `case (sel)`，每个键一行；写在表达式里时生成等价的 `?:` 链。用来代替一长串 `((sel === K) & v) | ...`（[`docs/state/async-fsm.md`](docs/state/async-fsm.md) §2.1）。
+- **fsm `?:` 链常量**：`const x = c0 ? v0 : c1 ? v1 : d` 这类 else 臂接着是 `?:`、至少两个条件的链，生成 `always_comb begin : comb_x`，每个条件一行 `if` / `else if`，最后 `else`，不再是一行很长的嵌套 `?:`。
+- **fsm 出错门控线**：push / pop 等待状态被 `Escape` 覆盖时，`vld` / `rdy` 在出错条件成立的那一拍撤掉（`(state_val == S) & !c`）。`c` 不只是一个信号（或其取反）时，每个不同的 `c` 生成一根门控线，各握手共用，不在每一行重复整条表达式。线名取最内层的 `Escape`：新增可选名字参数 `Escape(c, "abort")` → `esc_abort`；没写名字、条件是单个信号时为 `esc_<信号>`；其余为 `esc_<序号>`。`esc_` 成为保留前缀。
+- **fsm `[fsm.<id>] dir`**：把单个源的输出写到指定目录，不影响其他源。
 
 ## [2.9.10] - 2026-11-26
 

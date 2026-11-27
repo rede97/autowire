@@ -7,14 +7,14 @@ Entry
   Writes are incremental (same bytes → skipped); --force rewrites.
 
 Source (.mjs, never executed; the compiler reads the AST)
-  import { FsmGroup, Fsm, FsmPort, Input, Output, Dff, Const, PushPort, PopPort,
+  import { FsmGroup, Fsm, FsmPort, Input, Output, Dff, Const, Select, PushPort, PopPort,
            Chan, Instance, Caller, Escape, Raise, SvEnum, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction }
          from "<rel>/.autowire/dsl/fsm/dsl.mjs";
   import { Group, Iface, pkg, Enum } from "./other.mjs"   exported names of another fsm source
   @SvEnum({ pkg: "my_pkg", name?, prefix?, width? }) export class Op { static IDLE = 0; static GO = 1; }
                        an SV typedef enum in package my_pkg (emitted into this file's .sv);
                        Input(Op) / Output(Op) / Dff(Op) / PushPort({ op: Op, ... }) are typed,
-                       Op.GO is my_pkg::OP_GO; enum values only compare (===, !==) and select (?:);
+                       Op.GO is my_pkg::OP_GO; enum values only compare (===, !==) and select (?:, Select);
                        the class /** */ comment is copied above the typedef, enums 1 blank line apart
   One @FsmGroup class per file → plugins_dir/fsm/<Class>.sv; any @FsmPort classes
   @FsmGroup({ file: "dphy_rdi_sm" })   writes plugins_dir/fsm/dphy_rdi_sm.sv instead;
@@ -82,10 +82,14 @@ Logic
   Branch / loop conditions: a plain 1-bit signal expression, e.g. if (a & !b), sampled
          on the cycle that leaves the previous state, zero cycles
   Combinational logic: const c = expr before while (true) → assign (reuse, waveform name);
-         an expression written in place → inlined into always_comb
+         an expression written in place → inlined into always_comb;
+         const x = c0 ? v0 : c1 ? v1 : d (2+ conditions) → always_comb comb_x, if / else if / else
   Race: await (a | b).wait(1); then if (a) { ... } else { ... }  (if order = priority)
   Loops: while, do ... while, break [L], continue [L]; labeled blocks; no for
   Operators: & | ^ ~ ! && || === !== < > <= >= ?: x.bits(i) x.bits(hi, lo)
+  Select(sel, { RETRAIN: a, L1: b }, d): keys are sel's enum members (integer literals for a
+    plain sel); const x = Select(...) → always_comb comb_x with case (sel), default d;
+    written in place → (sel == K0) ? v0 : ((sel == K1) ? v1 : d)
   No arithmetic: declare SV functions with SvPackage("pkg", { f: SvFunction({ args: { a: 8 }, ret: 8 }) })
     and call pkg.f(x); the user package is compiled before the generated .sv
   @FsmPort class: constructor(n) { this.f = Output(n); ... }; sync methods hold actions,
@@ -100,7 +104,9 @@ Exception regions
   throw Raise()        at the end of this segment jump into the nearest catch (in a catch:
                        the outer one); its actions and the catch entry share the move
   catch { has no binding; no finally; a Caller call may not sit in a try block
-  Leaving a push / pop state by an escape withdraws vld / rdy in that cycle: (state_val == S) & !c
+  Leaving a push / pop state by an escape withdraws vld / rdy in that cycle: (state_val == S) & !c;
+  a gate c that is more than one (negated) signal is one wire shared by every handshake, named
+  after the innermost Escape: Escape(c, "abort") → esc_abort; Escape(fatal) → esc_fatal; else esc_<n>
 
 Output
   plugins_dir/fsm/<file>.sv    generated, do not edit (SoT is the .mjs); <file> is the
