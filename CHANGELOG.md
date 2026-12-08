@@ -2,6 +2,10 @@
 
 版本号和 GitHub Release 说明以本文件最上面一条 `## [x.y.z] - YYYY-MM-DD` 为准。`package.json` 的 `version` 必须和它相同。`hdxml` 是独立项目（[`rede97/hdxml`](https://github.com/rede97/hdxml)），用自己的版本，本文件只记录 `hdxml-version.txt` 钉的版本变化。
 
+## [2.9.11] - 2026-12-08
+
+- **文档**：修正 Wishbone regfile `Block` 下直接 Field 的自动 Cell 布局说明，明确直接 Field 之间不共享自动 Cell，旁路端口按分片导出，并区分布局容器与总线地址 Region。
+
 ## [2.9.10] - 2026-11-26
 
 - **回归进度条行**：去掉进度条两边的 `[` `]`；格式改为 `running n     mm:ss <进度条> compile x/N sim y/M`。耗时是 `mm:ss`，超过一小时为 `h:mm:ss`，这一行给小时预留三位数字和一个 `:`（未到一小时为空格），后面的列不移动；计数不再补 0，像 `%*d` 一样右对齐到各自上限的位数（running 按 `maxSlots`，compile / sim 按总数）。回归结束后最后一次进度条打印在 Results 树下面、Summary 上面（TTY 上，stderr）。

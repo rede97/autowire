@@ -180,7 +180,7 @@ export const sub_module_rst = Regfile(
 
 #### Block 超长 field 自动拆分（草案）
 
-目的：在 **Block** 下直接写宽 field，由 generate **自动拆成多个 32-bit cell + 分片 field**，**省去手动拼字段/拼 cell**。
+目的：在 **Block** 下直接写 Field，由 generate 使用独立的自动 cell 布局，并在需要时自动拆成多个 32-bit cell + 分片 field，**省去手动拼字段/拼 cell**。Block 是通用的布局与默认配置容器，也可以只包含显式 Cell。它不是总线地址 Region，地址窗口由 bus DSL 的 `SlaveRegion` 等构造。
 
 ```ts
 Block("wide", "Wide fields", BlockDefault.byteAlign(4), [
@@ -193,11 +193,11 @@ Block("wide", "Wide fields", BlockDefault.byteAlign(4), [
 
 规则：
 
-1. **仅 Block** 提供该能力；独立 cell / cell 内 field **不**自动跨 cell 拆分。  
-2. Block 直接子级的 Field，若放不进当前自动 cell 剩余空间或 **`width > 32`**：按定义序切开，生成连续 cell（**`offset` 可全省略**，按 block `bytes_align` 自动拼），每片 ≤32、按 `bits_align` 对齐。  
-3. 分片**内部**命名（已定）：cell ≈ `<field>_<i>`；field 片 ≈ `<name>_<i>`（`i` 自 0 = **LSB**）。**模块口保持分片**（`rg_<field>_0` / `rg_<field>_1` / …），**不**拼成一条 `width` 向量；作者接线时按分片口连接或显式 open。每片 cell/field 的 **desc 与注释**必须写明该片在完整字段空间的位置：`name[hi:lo] of [W-1:0]`（例 96-bit `key` → `key[31:0] of [95:0]` / `key[63:32] of [95:0]` / `key[95:64] of [95:0]`）。  
-4. 拆出的连续 cell **共享**同一 shadow（来自 **Block** `.shadow(...)` 缺省；无则皆无）——宽 field **禁止**按分片挂不同 shadow。  
-5. 与显式 `offset` 钉死的 cell **混排**：按定义序；**禁止**占用冲突。  
+1. **仅 Block** 提供直接 Field 的自动 cell 布局；独立 cell / cell 内 field **不**自动跨 cell 拆分。只有 Block 下的直接 Field 在 **`width > 32`** 时自动拆分。
+2. Block 的每个直接 Field 都生成一个或多个独立的自动 Cell。直接 Fields 之间不共用自动 Cell，也不使用当前自动 Cell 的剩余空间。每个分片按定义序放置，**`offset` 可全省略**，按 block `bytes_align` 自动拼，分片 ≤32、按 `bits_align` 对齐。
+3. 分片**内部**命名（已定）：cell ≈ `<field>_<i>`；field 片 ≈ `<name>_<i>`（`i` 自 0 = **LSB**）。模块口保持分片（`rg_<field>_0` / `rg_<field>_1` / …），**不**拼成一条 `width` 向量；作者接线时按分片口连接或显式 open。每片 cell/field 的 **desc 与注释**必须写明该片在完整字段空间的位置：`name[hi:lo] of [W-1:0]`（例 96-bit `key` → `key[31:0] of [95:0]` / `key[63:32] of [95:0]` / `key[95:64] of [95:0]）。
+4. 拆出的连续 cell **共享**同一 shadow（来自 **Block** `.shadow(...)` 缺省；无则皆无）——宽 field **禁止**按分片挂不同 shadow。
+5. 与显式 `offset` 钉死的 cell **混排**：按定义序；**禁止**占用冲突。
 6. 作者 **应当**对超长逻辑场用 block 直挂 field，**不必**手写多 cell，也 **不必**手算地址。旁路仍是分片口，**不要**等一条拼好的向量。
 
 其它规则：
@@ -213,7 +213,7 @@ Block("wide", "Wide fields", BlockDefault.byteAlign(4), [
 9. **Per-copy reset**：`.reset({ 0: a, 1: b, … })`；标量 = 各 copy 同值；**未列 copy 默认 0**（相对 **Cell** 的 shadow）。  
 9a. **复位域继承**：`Cell.resetDomain(...)` → 未自带的子 Cell 吃 `Block.resetDomain(...)` 缺省（宽 field 自动拆出的 cell 同样吃）→ 都吃 `RegfileDefault.defaultResetDomain(...)`（缺省 `"rst_n"`）。声明了的域若**无 cell 使用**则不出端口；`"rst_n"`（`i_rst_n`）不受此剪枝，**永远保留**。多份 regfile 可声明**同名**复位域：各叶子各出 `i_<name>` 口，bus Type-A wrapper **按名合并**成一个 wrapper input 统一上提（同名 = 同一信号）。
 10. Cell **可**在 block 内或独立于 regfile body；field **禁止** `bits`，用 `width` + 可选 bit `offset`；cell `bits_align` 缺省 8。  
-11. Block **可以**直接挂超长 Field，generate **自动拆** cell/field，口上 **自动拼齐**。  
+11. Block **可以**直接挂超长 Field，generate **自动拆** cell/field，口上保持**按分片导出**，不拼成一条宽向量。
 12. **Cell/Block `offset` 可省略**：默认按 `bytes_align` 自动拼地址；显式 `offset` 仅用于钉位。
 
 ## 4. 作为生成器插件（类型 A）
