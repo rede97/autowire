@@ -8,7 +8,7 @@ Entry
 
 Source (.mjs, never executed; the compiler reads the AST)
   import { FsmGroup, Fsm, FsmPort, Input, Output, Dff, Const, Select, PushPort, PopPort,
-           Chan, Instance, Caller, Escape, Raise, SvEnum, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction }
+           Chan, Instance, Caller, Escape, SvEnum, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction }
          from "<rel>/.autowire/dsl/fsm/dsl.mjs";
   import { Group, Iface, pkg, Enum } from "./other.mjs"   exported names of another fsm source
   @SvEnum({ pkg: "my_pkg", name?, prefix?, width? }) export class Op { static IDLE = 0; static GO = 1; }
@@ -30,7 +30,7 @@ Source (.mjs, never executed; the compiler reads the AST)
                        { enter, leave[, move][, border] }); on the _wrap a logic vector
   @Fsm({ stateType: "my_state_e" })   state enum type in <module>_pkg, one member per line;
                        default <module>_state_e
-  @Fsm({ pkg: "my_pkg", statePrefix: "SM" })   state enum, state_flags_t, decoder and action struct
+  @Fsm({ pkg: "my_pkg", statePrefix: "SM" })   state enum, action struct and its builder
                        go into the @SvEnum package my_pkg (declared in this file or an imported one)
                        instead of <module>_pkg; names in a shared package must be unique: give each a statePrefix
   @Fsm({ wrap: true | "name" })   also emits module <name>_wrap (or "name"): same ports, enum
@@ -40,8 +40,8 @@ Source (.mjs, never executed; the compiler reads the AST)
   Control signals: normalized packed struct action (<module>_action_t), constructed from
                        (state_val, state_next, state_move) by <module>_build_action:
                        action.enter.<MEMBER> entering a state, action.leave.<MEMBER> leaving a state,
-                       action.move.<A>_to_<B> / keep_<S> (only transitions consumed by actions),
-                       action.border.<name> (aggregated Escape region exits);
+                       action.move.<A>_to_<B> / keep_<S>, action.border.<name> (Escape exits);
+                       only the members an action consumes exist (exportAction: every enter / leave);
                        comb_state drives only {state_move, state_next}, action-only branches
                        tint the consumer's own if / else block (no _0/_1 edge suffixes)
   undecorated async method   sub-FSM, inlined at each call: no module, no start / done
@@ -101,17 +101,25 @@ Logic
     async methods are inlined like sub-FSMs, `m(a) { return expr; }` works in expressions
   Trap state: await ALWAYS_0.wait(1)
 
-Exception regions
-  try { Escape(c); ... } catch { ... }   every state of the try block (loops, branches,
-                       inlined sub-FSM states, inner try blocks) leaves into the catch
-                       while c holds, before its own condition; outer Escapes first, then
-                       writing order; the catch itself is covered only by outer ones
-  throw Raise()        at the end of this segment jump into the nearest catch (in a catch:
-                       the outer one); its actions and the catch entry share the move
-  catch { has no binding; no finally; a Caller call may not sit in a try block
+Escape (a guarded task)
+  [L:] [r =] await Escape(c, task)   task: x.wait(v), s.push(v), q.pop(), this.sub({ ... }) /
+                       iface.method(...) or another Escape(...), written without await;
+                       while c holds, every state of the task (loops, branches, inlined
+                       sub-FSM states, inner Escapes) leaves to the statement after the call,
+                       before its own condition; outer Escapes first; the task's value passes through
+  if (c) { ... }       right after the call is the handler: c still holds in the escape cycle,
+                       and is known false when the task ended by itself (no catch, no throw)
+  c is one named 1-bit signal or its negation: Escape(fatal, ...), Escape(!en, ...);
+                       name a compound condition first, const abort = a | b; → assign abort = ...
+  the name is the signal (not_<signal> when negated): action.border.<name>, gate wire esc_<name>
+  a guarded sub-FSM call may go without a label: the callee's states keep their own names
+  the guarded task always passes through a state (compile error otherwise); a Caller call
+                       may not sit under an Escape; try / catch and throw Raise() are compile errors
   Leaving a push / pop state by an escape withdraws vld / rdy in that cycle: (state_val == S) & !c;
-  a gate c that is more than one (negated) signal is one wire shared by every handshake, named
-  after the innermost Escape: Escape(c, "abort") → esc_abort; Escape(fatal) → esc_fatal; else esc_<n>
+  a gate that or-s several conditions is one wire shared by every handshake, named after the
+  innermost Escape: esc_<name>
+  action.border.<name>: every pair the Escape leaves by; <name>_to_<T> when it reaches several
+                       states; esc_to_<T> when two or more Escapes land in T
 
 Output
   plugins_dir/fsm/<file>.sv    generated, do not edit (SoT is the .mjs); <file> is the
@@ -125,6 +133,9 @@ Output
   an Output wider than 1 bit or any Dff written with 2+ values: unique case (1'b1), one row per value
                                (Output: comb_<x>, default 0; Dff: in ff_<x>, default holds;
                                external Dff: comb_<x> drives <x>_set and <x>_next together)
+  a statement past 100 columns breaks at the top-level ?: of its right-hand side, else at
+                               its top-level | or &; a case row puts its statement under the label;
+                               a push row assigns field by field; a builder row breaks after its =
   a group that is instantiated from another file must itself be an [fsm.<id>] source
 
 Not yet (compile error names the feature): push / pop without await (Future),

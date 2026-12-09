@@ -71,12 +71,15 @@ export function verilatorLint(o: {
 	};
 }
 
-/** Build `sources` with top `top` into `dir`, then run the binary. */
+/** Build `sources` with top `top` into `dir`, then run the binary: once, or once per
+ *  `runs` entry (its plusargs); the outputs are concatenated and the first non-zero
+ *  exit code is returned. */
 export function verilatorSim(o: {
 	dir: string;
 	top: string;
 	sources: string[];
 	args?: string[];
+	runs?: string[][];
 }): VerilatorRun {
 	const env = verilatorEnv();
 	const build = Bun.spawnSync({
@@ -114,17 +117,19 @@ export function verilatorSim(o: {
 		o.dir,
 		`V${o.top}${process.platform === "win32" ? ".exe" : ""}`,
 	);
-	const run = Bun.spawnSync({
-		cmd: [exe],
-		env,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	return {
-		buildOk: true,
-		buildLog,
-		exitCode: run.exitCode,
-		stdout: run.stdout.toString(),
-		stderr: run.stderr.toString(),
-	};
+	let exitCode: number | null = 0;
+	let stdout = "";
+	let stderr = "";
+	for (const args of o.runs ?? [[]]) {
+		const run = Bun.spawnSync({
+			cmd: [exe, ...args],
+			env,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (exitCode === 0) exitCode = run.exitCode;
+		stdout += run.stdout.toString();
+		stderr += run.stderr.toString();
+	}
+	return { buildOk: true, buildLog, exitCode, stdout, stderr };
 }

@@ -278,7 +278,7 @@ async tint_ctl({
 	expect(sv).not.toContain("state_guard_");
 	expect(sv).not.toContain("state_drive_");
 	expect(sv).toContain(
-		"assign action = tint_ctl_pkg::tint_ctl_build_action(state_val, state_next, state_move);",
+		"assign action = tint_ctl_pkg::tint_ctl_build_action(state_next, state_move);",
 	);
 	// External Dff _set is gated by if (go) at the consumer.
 	expect(sv).toContain(
@@ -286,7 +286,7 @@ async tint_ctl({
 	);
 });
 
-test("shared Escape regions hoist into nested multi-label case and aggregate action.border", async () => {
+test("a guarded task hoists its Escape over a multi-label case and consumes action.border", async () => {
 	const sv = await compileBody(`@Fsm
 async region_ctl({
   abort = Input(1),
@@ -296,12 +296,8 @@ async region_ctl({
   clr = Output(1),
 }) {
   while (true) {
-    try {
-      Escape(abort, "abort");
-      S0: await step.wait(1);
-      S1: await step.wait(0);
-      S2: await done.wait(1);
-    } catch {
+    await Escape(abort, this.steps({ step, done }));
+    if (abort) {
       if (flag) {
         AB0: await abort.wait(0);
       } else {
@@ -310,10 +306,22 @@ async region_ctl({
       }
     }
   }
+}
+async steps({
+  step = Input(1),
+  done = Input(1),
+}) {
+  S0: await step.wait(1);
+  S1: await step.wait(0);
+  S2: await done.wait(1);
 }`);
-	// Shared Escape condition is hoisted once over S0, S1, S2.
+	// The unlabeled guarded call keeps the callee's state names; the Escape condition
+	// is written once over S0, S1, S2.
 	expect(sv).toContain("      S0, S1, S2:\n        if (abort) begin");
-	// Consumer uses aggregated border or enter signal, not per-state S0_to_AB1 / S1_to_AB1 / S2_to_AB1.
+	// The handler's if (abort) is known true on the escape: no second test of it.
+	expect(sv).not.toMatch(/if \(abort\) begin\s+if \(abort\)/);
+	// AB1 is entered by the escape only: the consumer reads its enter, not S0_to_AB1 ...
+	expect(sv).toContain("assign clr = action.enter.AB1;");
 	expect(sv).not.toContain("S0_to_AB1");
 	expect(sv).not.toContain("S1_to_AB1");
 	expect(sv).not.toContain("S2_to_AB1");
@@ -327,22 +335,72 @@ async esc_hs({
   s = PushPort(8),
   v = Dff(8),
 }) {
-  let r;
   while (true) {
-    try {
-      Escape(stop);
-      TAKE: r = await q.pop();
-      v.set(r);
-      SEND: await s.push(v.val);
-    } catch {
+    await Escape(stop, this.xfer({ q, s, v }));
+    if (stop) {
       HALT: await stop.wait(0);
     }
   }
+}
+async xfer({
+  q = PopPort(8),
+  s = PushPort(8),
+  v = Dff(8),
+}) {
+  let r;
+  TAKE: r = await q.pop();
+  v.set(r);
+  SEND: await s.push(v.val);
 }`);
 	// A peer that sees rdy / vld while stop holds would complete a transfer the
 	// state machine drops: the escape term gates both ends.
 	expect(sv).toMatch(/assign q_rdy\s+= \(state_val == TAKE\) & !stop;/);
 	expect(sv).toMatch(/assign s_vld\s+= \(state_val == SEND\) & !stop;/);
+});
+
+test("Escape guards one wait / push / pop in place and passes the value through", async () => {
+	const sv = await compileBody(`@Fsm
+async esc_one({
+  stop = Input(1),
+  en = Input(1),
+  q = PopPort(8),
+  v = Dff(8),
+  seen = Output(1),
+}) {
+  let r;
+  while (true) {
+    TAKE: r = await Escape(!en, Escape(stop, q.pop()));
+    if (!en) {
+      OFF: await en.wait(1);
+    } else if (stop) {
+      seen.pulse();
+      HALT: await stop.wait(0);
+    } else {
+      v.set(r);
+    }
+  }
+}`);
+	// Outer Escape first; the handlers' tests are known on each exit.
+	expect(sv).toContain(
+		[
+			"      TAKE:",
+			"        if (!en) begin",
+			"          {state_move, state_next} = {1'b1, OFF};",
+			"        end else if (stop) begin",
+			"          {state_move, state_next} = {1'b1, HALT};",
+			"        end else if (q_vld) begin",
+			"          {state_move, state_next} = {1'b1, TAKE};",
+			"        end",
+		].join("\n"),
+	);
+	// A negated condition is named not_<signal>; the gate wire follows the innermost Escape.
+	expect(sv).toMatch(/assign esc_stop\s+= !en \| stop;/);
+	expect(sv).toMatch(/assign q_rdy\s+= \(state_val == TAKE\) & !esc_stop;/);
+	expect(sv).toContain("assign seen = action.enter.HALT;");
+	// The popped value is written on the normal exit only.
+	expect(sv).toContain(
+		"end else if (action.move.keep_TAKE) begin\n      v <= q_data;",
+	);
 });
 
 test("a compound escape gate is one wire named after its innermost Escape", async () => {
@@ -355,60 +413,214 @@ async esc_wire({
   s = PushPort(8),
   v = Dff(8),
 }) {
-  let r;
+  const recover = err & go;
   while (true) {
-    try {
-      Escape(off);
-      try {
-        Escape(err & go, "recover");
-        TAKE: r = await q.pop();
-        v.set(r);
-      } catch {
-        CLR: await err.wait(0);
-      }
-      try {
-        Escape(err);
-        SEND: await s.push(v.val);
-        PEND: await s.push(v.val);
-      } catch {
-        CLR2: await err.wait(0);
-      }
-    } catch {
+    await Escape(off, this.body({ err, recover, q, s, v }));
+    if (off) {
       HALT: await off.wait(0);
     }
   }
+}
+async body({
+  err = Input(1),
+  recover = Input(1),
+  q = PopPort(8),
+  s = PushPort(8),
+  v = Dff(8),
+}) {
+  let r;
+  TAKE: r = await Escape(recover, q.pop());
+  if (recover) {
+    CLR: await err.wait(0);
+  } else {
+    v.set(r);
+  }
+  await Escape(err, this.send({ s, v }));
+  if (err) {
+    CLR2: await err.wait(0);
+  }
+}
+async send({
+  s = PushPort(8),
+  v = Dff(8),
+}) {
+  SEND: await s.push(v.val);
+  PEND: await s.push(v.val);
 }`);
-	// Named: esc_<name>; unnamed one-signal innermost Escape: esc_<signal>.
-	expect(sv).toMatch(/assign esc_recover\s+= off \| \(err & go\);/);
+	// The compound condition is a named assign; every gate wire is esc_<signal>.
+	expect(sv).toMatch(/assign recover\s+= err & go;/);
+	expect(sv).toMatch(/assign esc_recover\s+= off \| recover;/);
 	expect(sv).toMatch(/assign esc_err\s+= off \| err;/);
 	expect(sv).toMatch(/assign q_rdy\s+= \(state_val == TAKE\) & !esc_recover;/);
 	expect(sv).toContain("(state_val == SEND) & !esc_err");
 	expect(sv).not.toContain("& !(off | err)");
+	expect(sv).not.toMatch(/esc_\d/);
 	expect(sv).toMatch(/^\s*logic\b[^;]*\besc_recover\b/m);
 });
 
-test('Escape(c, "name") rejects a name that is not an SV identifier', async () => {
-	const err = await compileBody(`@Fsm
-async esc_bad({
-  off = Input(1),
-  q = PopPort(8),
-  v = Dff(8),
+test("two Escapes landing in one state share the border esc_to_<T>", async () => {
+	const sv = await compileBody(`@Fsm
+async land_ctl({
+  abort = Input(1),
+  retry = Input(1),
+  skip = Input(1),
+  go = Input(1),
+  done = Input(1),
+  clr = Output(1),
 }) {
-  let r;
-  while (true) {
-    try {
-      Escape(off, "a-b");
-      TAKE: r = await q.pop();
-      v.set(r);
-    } catch {
-      HALT: await off.wait(0);
+  Round: while (true) {
+    IDLE: await go.wait(1);
+    if (!skip) {
+      await Escape(abort, this.work({ go, done }));
+      if (!abort) continue Round;
+      clr.pulse();
+    }
+    while (true) {
+      EXIT: await Escape(retry, done.wait(1));
+      if (!retry) break;
+      clr.pulse();
     }
   }
-}`).then(
-		() => "",
-		(e: Error) => e.message,
+}
+async work({
+  go = Input(1),
+  done = Input(1),
+}) {
+  W0: await go.wait(1);
+  W1: await done.wait(1);
+}`);
+	expect(sv).toContain("logic esc_to_EXIT;");
+	expect(sv).toContain("assign clr = action.border.esc_to_EXIT;");
+	expect(sv).toContain(
+		"a.border.esc_to_EXIT = (nxt == EXIT) & ((cur == W0) | (cur == W1) | (cur == EXIT));",
 	);
-	expect(err).toContain("is not a valid SystemVerilog identifier");
+});
+
+test("only the enter / leave members an action consumes are built", async () => {
+	const sv = await compileBody(`@Fsm
+async sparse_ctl({
+  go = Input(1),
+  done = Input(1),
+  mark = Output(1),
+}) {
+  while (true) {
+    IDLE: await go.wait(1);
+    RUN: await done.wait(1);
+    mark.pulse();
+    FLUSH: await done.wait(0);
+  }
+}`);
+	expect(sv).toContain(
+		"  typedef struct packed {\n    logic FLUSH;\n  } sparse_ctl_enter_t;",
+	);
+	expect(sv).not.toContain("sparse_ctl_leave_t");
+	expect(sv).not.toContain("state_flags_t");
+	expect(sv).not.toContain("decode_state");
+	expect(sv).not.toContain("lint_off");
+	expect(sv).toContain("a.enter.FLUSH = (nxt == FLUSH);");
+	expect(sv).toContain(
+		"assign action = sparse_ctl_pkg::sparse_ctl_build_action(state_next, state_move);",
+	);
+});
+
+test("a statement past 100 columns breaks at its top-level operator, a case row under its label", async () => {
+	const sv = await compileBody(`@Fsm
+async wrap_ctl({
+  go = Input(1),
+  done = Input(1),
+  first_long_condition_name = Input(1),
+  second_long_condition_name = Input(1),
+  third_long_condition_name = Input(1),
+  pick_the_first_value_here = Input(1),
+  first_candidate_value_bus = Input(16),
+  second_candidate_value_bus = Input(16),
+  out = Output(16),
+  cnt = Dff(16),
+  req = PushPort({ address_of_the_request: 32, write_data_of_the_request: 32, select_of_request: 4 }),
+}) {
+  const any_of_the_long_conditions =
+    first_long_condition_name | second_long_condition_name | third_long_condition_name;
+  const all_of_the_long_conditions =
+    first_long_condition_name & second_long_condition_name & third_long_condition_name;
+  while (true) {
+    IDLE: await go.wait(1);
+    out.pulse(pick_the_first_value_here ? first_candidate_value_bus : second_candidate_value_bus);
+    WAIT_FOR_THE_VERY_LONG_NAMED_COMPLETION_EVENT_OF_THIS_STEP: await done.wait(1);
+    cnt.set(pick_the_first_value_here ? first_candidate_value_bus : second_candidate_value_bus);
+    SEND_A: await req.push({
+      address_of_the_request: 1,
+      write_data_of_the_request: 2,
+      select_of_request: 3,
+    });
+    cnt.set(first_candidate_value_bus);
+    SEND_B: await req.push({
+      address_of_the_request: 4,
+      write_data_of_the_request: 5,
+      select_of_request: 6,
+    });
+    if (any_of_the_long_conditions | all_of_the_long_conditions) {
+      HOLD: await done.wait(0);
+    }
+  }
+}`);
+	// A builder row breaks after its `=` and stays out of the alignment.
+	expect(sv).toContain(
+		[
+			"      a.enter.WAIT_FOR_THE_VERY_LONG_NAMED_COMPLETION_EVENT_OF_THIS_STEP =",
+			"        (nxt == WAIT_FOR_THE_VERY_LONG_NAMED_COMPLETION_EVENT_OF_THIS_STEP);",
+			"      a.enter.SEND_A = (nxt == SEND_A);",
+		].join("\n"),
+	);
+	// An OR chain, else an AND chain: the operator leads, under the `=`.
+	expect(sv).toContain(
+		[
+			"  assign any_of_the_long_conditions = first_long_condition_name",
+			"                                    | second_long_condition_name",
+			"                                    | third_long_condition_name;",
+			"  assign all_of_the_long_conditions = first_long_condition_name",
+			"                                    & second_long_condition_name",
+			"                                    & third_long_condition_name;",
+		].join("\n"),
+	);
+	// A top-level ?: keeps its condition on the first line.
+	expect(sv).toContain(
+		[
+			"  assign out = action.enter.WAIT_FOR_THE_VERY_LONG_NAMED_COMPLETION_EVENT_OF_THIS_STEP",
+			"             ? (pick_the_first_value_here ? first_candidate_value_bus : second_candidate_value_bus)",
+			"             : 16'h0000;",
+		].join("\n"),
+	);
+	// A case row goes under its label, then wraps like any statement.
+	expect(sv).toContain(
+		[
+			"        action.enter.SEND_A:",
+			"          cnt <= pick_the_first_value_here",
+			"               ? first_candidate_value_bus",
+			"               : second_candidate_value_bus;",
+			"        action.enter.SEND_B: cnt <= first_candidate_value_bus;",
+		].join("\n"),
+	);
+	// A push whose concatenation would pass 100 columns assigns field by field.
+	expect(sv).toContain(
+		[
+			"    req_vld                       = '0;",
+			"    req_address_of_the_request    = '0;",
+			"    req_write_data_of_the_request = '0;",
+			"    req_select_of_request         = '0;",
+			"    case (state_val)",
+			"      SEND_A: begin",
+			"        req_vld                       = 1'b1;",
+			"        req_address_of_the_request    = 32'h00000001;",
+			"        req_write_data_of_the_request = 32'h00000002;",
+			"        req_select_of_request         = 4'h3;",
+			"      end",
+		].join("\n"),
+	);
+	// Only line breaks are added: no line but a bare state name passes 100 columns.
+	const long = sv
+		.split("\n")
+		.filter((l) => l.length > 100 && !l.includes("{state_move, state_next}"));
+	expect(long).toEqual([]);
 });
 
 test("Select is one case on its selector: an enum const, and inline a ?: chain", async () => {

@@ -56,10 +56,9 @@ export function SvFunction() {
 	return {};
 }
 
-export function Escape() {}
-
-export function Raise() {
-	return new Error("Raise");
+/** `await Escape(c, task)`: the task's value passes through. */
+export function Escape(_cond, task) {
+	return task;
 }
 
 /** `@SvEnum({ pkg, name, width, prefix })` on a class of static members. */

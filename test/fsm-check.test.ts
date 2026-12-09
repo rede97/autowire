@@ -30,51 +30,73 @@ const cases: [string, string, string][] = [
 		"Caller takes an async sub-FSM",
 	],
 	[
-		"throw Raise() outside a try",
+		"try / catch",
+		fsm(
+			"while (true) { try { S: await go.wait(1); x.pulse(); } catch { T: await b.wait(1); } }",
+		),
+		"try / catch is gone (2.10.0): write await Escape(c, task)",
+	],
+	[
+		"throw",
 		fsm(
 			"while (true) { S: await go.wait(1); if (b) throw Raise(); x.pulse(); }",
 		),
-		"needs an enclosing try block",
+		"throw Raise() is gone (2.10.0)",
 	],
 	[
-		"throw of something else",
-		fsm(
-			"while (true) { try { S: await go.wait(1); if (b) throw 1; x.pulse(); } catch { T: await b.wait(1); } }",
-		),
-		"throw takes Raise()",
+		"Escape as a statement",
+		fsm("while (true) { Escape(b, go.wait(1)); x.pulse(); }"),
+		"an Escape guards a task and is awaited",
 	],
 	[
-		"Escape after a statement",
-		fsm(
-			"while (true) { try { S: await go.wait(1); Escape(b); x.pulse(); } catch { T: await b.wait(1); } }",
-		),
-		"belongs at the start of a try block",
+		"Escape with a name argument",
+		fsm('while (true) { S: await Escape(b, "stop", go.wait(1)); x.pulse(); }'),
+		"an Escape has no name argument",
 	],
 	[
-		"catch binds a value",
-		fsm(
-			"while (true) { try { Escape(b); S: await go.wait(1); x.pulse(); } catch (e) { T: await b.wait(1); } }",
-		),
-		"there is no exception value",
+		"Escape with one argument",
+		fsm("while (true) { S: await Escape(b); x.pulse(); }"),
+		"await Escape(c, task) takes a 1-bit signal and one task",
 	],
 	[
-		"finally",
-		fsm(
-			"while (true) { try { Escape(b); S: await go.wait(1); x.pulse(); } catch { T: await b.wait(1); } finally { U: await go.wait(1); } }",
-		),
-		"finally is not supported",
+		"Escape of an awaited task",
+		fsm("while (true) { S: await Escape(b, await go.wait(1)); x.pulse(); }"),
+		"pass the task itself, without await",
+	],
+	[
+		"compound Escape condition",
+		fsm("while (true) { S: await Escape(b | go, go.wait(1)); x.pulse(); }"),
+		"name a compound condition first: const abort = a | b;",
 	],
 	[
 		"constant Escape condition",
-		fsm(
-			"while (true) { try { Escape(ALWAYS_1); S: await go.wait(1); x.pulse(); } catch { T: await b.wait(1); } }",
-		),
+		fsm("while (true) { S: await Escape(ALWAYS_1, go.wait(1)); x.pulse(); }"),
 		"Escape condition is a constant",
 	],
 	[
-		"Caller call inside a try",
-		`${fsm("const reg = Caller(this.s, {});\nlet r;\nwhile (true) { S: await go.wait(1); try { Escape(b); C: r = await reg.call({ a: go }); x.pulse(); } catch { T: await b.wait(1); } }", ports1)}\n${sub}`,
-		"cannot sit in a try block",
+		"Escape task that is not a task",
+		fsm("while (true) { S: await Escape(b, go); x.pulse(); }"),
+		"await",
+	],
+	[
+		"guarded task with a path that has no state",
+		`${fsm("while (true) { S: await go.wait(1); await Escape(b, this.opt({ a: go })); x.pulse(); }")}\nasync opt(${P("a = Input(1)")}) { if (a) { W: await a.wait(0); } }`,
+		"a path through the guarded task has no state",
+	],
+	[
+		"unlabeled guarded call inlined twice",
+		`${fsm("while (true) { await Escape(b, this.w({ a: go })); x.pulse(); await Escape(b, this.w({ a: go })); }")}\nasync w(${P("a = Input(1)")}) { W: await a.wait(1); }`,
+		"state W is declared twice: label the call that inlines it",
+	],
+	[
+		"value of an escaped pop read on the escape path",
+		`@Fsm\nasync f(${P("b = Input(1)", "q = PopPort(4)", "d = Dff(4)")}) {\nlet r;\nwhile (true) { S: r = await Escape(b, q.pop()); d.set(r); }\n}`,
+		"an escape leaves S without the value of the pop in state S: read it where the Escape condition is tested false",
+	],
+	[
+		"Caller call under an Escape",
+		`${fsm("const reg = Caller(this.s, {});\nlet r;\nwhile (true) { S: await go.wait(1); C: r = await Escape(b, reg.call({ a: go })); x.pulse(); }", ports1)}\n${sub}`,
+		"cannot sit under an Escape",
 	],
 	[
 		"stateValues misses a state",
@@ -224,7 +246,7 @@ const cases: [string, string, string][] = [
 	],
 	[
 		"sub-FSM with a valueless path",
-		`${fsm("let r;\nwhile (true) { S: await go.wait(1); C: r = await this.s({ a: b }); d.set(r); x.pulse(); }", ports1)}\nasync s(${P("a = Input(1)")}) { W: await a.wait(1); if (a) return a; }`,
+		`${fsm("let r;\nwhile (true) { S: await go.wait(1); C: r = await this.s({ a: b, c: go }); d.set(r); x.pulse(); }", ports1)}\nasync s(${P("a = Input(1)", "c = Input(1)")}) { W: await a.wait(1); if (c) return a; }`,
 		"without return <value>",
 	],
 	[

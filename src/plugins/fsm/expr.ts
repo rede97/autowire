@@ -13,12 +13,34 @@ import type {
 import type { Src } from "./source.ts";
 
 export function lit(width: number, v: bigint): Sv {
-	if (width === 1) return { k: "atom", text: `1'b${v}` };
+	if (width === 1) return { k: "atom", text: `1'b${v}`, value: v };
 	const digits = Math.ceil(width / 4);
 	return {
 		k: "atom",
 		text: `${width}'h${v.toString(16).padStart(digits, "0")}`,
+		value: v,
 	};
+}
+
+/** `!c` stripped of its negations: the tested expression and whether it is negated. */
+export function unNot(c: Sv): { e: Sv; neg: boolean } {
+	let e = c;
+	let neg = false;
+	while (e.k === "un" && e.op === "!") {
+		neg = !neg;
+		e = e.arg;
+	}
+	return { e, neg };
+}
+
+/** A condition that is one named signal or its negation (an Escape condition, §3.7). */
+export function condSignal(c: Sv): { name: string; neg: boolean } | undefined {
+	const { e, neg } = unNot(c);
+	return e.k === "atom" &&
+		e.value === undefined &&
+		/^[A-Za-z_]\w*$/.test(e.text)
+		? { name: e.text, neg }
+		: undefined;
 }
 
 export function constSig(width: number, v: bigint): Sig {
@@ -224,7 +246,11 @@ function evalVal(
 							node.property,
 							`${t.cls} has no member ${node.property.name} (${[...t.members.keys()].join(", ")})`,
 						);
-					return { sv: atom(`${t.pkg}::${m.sv}`), width: t.width, enum: t };
+					return {
+						sv: { k: "atom", text: `${t.pkg}::${m.sv}`, value: m.value },
+						width: t.width,
+						enum: t,
+					};
 				}
 			}
 			if (node.property.type === "Identifier" && !node.computed) {
@@ -571,7 +597,10 @@ function select(
 					k,
 					`${sel.enum.cls} has no member ${k.name} (${[...sel.enum.members.keys()].join(", ")})`,
 				);
-			key = { sv: atom(`${sel.enum.pkg}::${mem.sv}`), width: sel.width };
+			key = {
+				sv: { k: "atom", text: `${sel.enum.pkg}::${mem.sv}`, value: mem.value },
+				width: sel.width,
+			};
 		} else {
 			if (k.type !== "NumericLiteral")
 				return src.fail(

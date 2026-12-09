@@ -82,28 +82,36 @@ class G {
 }
 `;
 
-/** throw Raise() (§3.7): no doc example; the raising segment and the catch entry share a move. */
-const RAISE = `@Fsm
-async raise_ctl({
+/** Escape around one wait / pop / push, nested (§3.7): no doc example runs these in simulation. */
+const ESC_ONE = `@Fsm
+async esc_one({
   // control
-  go = Input(1),
-  bad = Input(1),
-  done = Input(1),
+  halt = Input(1),
+  stop = Input(1),
+  // data
+  q = PopPort(4),
+  s = PushPort(4),
+  v = Dff(4),
   // outputs
-  mark = Output(1),
-  fix = Output(1),
+  halted = Output(1),
+  stopped = Output(1),
 }) {
+  let r;
   while (true) {
-    IDLE: await go.wait(1);
-    try {
-      if (bad) {
-        mark.pulse();
-        throw Raise();
+    TAKE: r = await Escape(halt, Escape(stop, q.pop()));
+    if (halt) {
+      halted.pulse();
+      HALT: await halt.wait(0);
+    } else if (stop) {
+      stopped.pulse();
+      STOP: await stop.wait(0);
+    } else {
+      v.set(r);
+      SEND: await Escape(stop, s.push(v.val));
+      if (stop) {
+        stopped.pulse();
+        SEND_STOP: await stop.wait(0);
       }
-      Work: await done.wait(1);
-    } catch {
-      fix.pulse();
-      Fix: await done.wait(1);
     }
   }
 }`;
@@ -123,7 +131,7 @@ describe("verilator", () => {
 		async () => {
 			const units: [string, string][] = [
 				["edges", await compileBody(EDGES)],
-				["raise_ctl", await compileBody(RAISE)],
+				["esc_one", await compileBody(ESC_ONE)],
 				["w_wrap", await compileText(WRAP)],
 			];
 			for (const f of DEMOS) {
@@ -153,7 +161,7 @@ describe("verilator", () => {
 		["reg_mgr", "reg_mgr", "reg_mgr", ""],
 		["escape_ctl", "escape_ctl", "escape_ctl", ""],
 		["phy_mon", "phy_ctl", "phy_mon", ""],
-		["raise_ctl", "", "raise_ctl", ""],
+		["esc_one", "", "esc_one", ""],
 		["cmd_post", "cmd_ctl", "cmd_post", ""],
 	] as const)
 		verilatorTest(
@@ -161,7 +169,7 @@ describe("verilator", () => {
 			async () => {
 				const sv = file
 					? (await compileDemo(`fsm/${file}.mjs`)).sv
-					: await compileBody(RAISE);
+					: await compileBody(ESC_ONE);
 				withDir("aw-fsm-sim-", (dir) => {
 					const dutFile = join(dir, "dut.sv");
 					writeFileSync(dutFile, sv);

@@ -46,7 +46,7 @@ mjs = "fsm/cfg_load.mjs"
 [fsm.reg_mgr]
 mjs = "fsm/reg_mgr.mjs"
 
-# §3.7 try / Escape: nested error regions, soft reset, multi-level cleanup
+# §3.7 Escape: nested guarded tasks, soft reset, multi-level cleanup
 [fsm.escape_ctl]
 mjs = "fsm/escape_ctl.mjs"
 

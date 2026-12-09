@@ -50,7 +50,9 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 - **主流程一台，常驻的监视 / 应答拆成小状态机**，之间只走端口和 channel。原来 `sm_drv` 里"一直在跑"的逻辑（对端请求记录、PM 应答、时钟握手）各自成为一个进程，主流程用 `push` 发请求、用 `Dff` 端口给许可（`sm2lm_allow_*`、`sm2pm_claim`）。
 - **可复用的步骤写成子状态机**：`ltsm_do`（发 LTSM 操作、等目标状态）、`entry_hs` / `exit_hs`（握手）。调用标签就是状态名前缀（`RESET_LTSM: await this.ltsm_do({...})` → `SM_RESET_LTSM_ISSUE`）。
 - **一组固定的写入写成同步方法**：不带 `async` 的组方法，作为语句调用（`this.revoke_grants({...});`），不增加状态。比一串 `.set(0)` 好读，生成的 RTL 不变。
-- **中止优先级用 `try` / `Escape` 的嵌套表达**：最外层是软件模式停放，然后是 LinkError，再里面是 Disabled / LinkReset。不要在每个状态里写一遍中止条件。
+- **中止优先级用嵌套的 `Escape` 表达**：每一层是一个子状态机，上一层写 `await Escape(c, this.<下一层>({...}));`，紧跟的 `if (c) { ... }` 是这一层的处理流程。最外层是软件模式停放（`Escape(!rg_rdi_sm_hw_en, ...)`），然后是 LinkError（`Escape(fatal, ...)`），再里面是 Disabled / LinkReset（`Escape(abort, ...)`）。不要在每个状态里写一遍中止条件。
+- **复合的中止条件先起名**：`const abort = want_disable | want_link_reset;` 生成 `assign abort = ...`，`Escape` 只接受一个有名字的 1 位信号（或它的取反）。这个名字同时是波形里的线、`action.border.<名字>` 和握手门控线 `esc_<名字>`。
+- **从主流程里抽出来的子状态机端口会很多**（`rdi_sm` 的三层分别是 53 / 60 / 76 个）：调用处用简写 `{ a, b, c }`，按分组排成几行；子状态机里的状态标签保持原样，被 `Escape` 保护的调用可以不写标签，状态名不变。
 - **所有控制逻辑放在一个时钟上**（RDI 放在 `plclk_div`）。时钟变慢时，TB 的等待预算和计时器的计数要一起换算。
 
 ## 5. 命名
@@ -65,7 +67,7 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 - 生成后先对每个 `_wrap` 跑 Verilator `--lint-only -Wall`（带上 package 文件），再跑回归。
 - TB 读主状态：`dut.<...>.u_<模块>.state_val`，类型 `dphy_rdi_fsm_pkg::dphy_rdi_sm_state_e`，比较用带前缀的成员（`dphy_rdi_fsm_pkg::SM_RETRAIN_WAIT_ACTIVE_REQ`）。封装成 `sm_state()` / `wait_sm_state(state, budget, what)` 两个 helper，用例里只按状态名写。
 - **协议规则要有反向用例**：例如 Retrain 结束必须先 NOP 再 Active。只测正向路径时，漏掉 NOP 门控也能通过；反向用例是"不给 NOP 直接给 Active，状态机停在等待状态、`pl_state_sts` 不变"。
-- 改名、拆文件、换 package 这类重构，最好让生成的 RTL 逐字节不变（例如抽同步方法）；变了就跑完整回归。
+- 改名、拆文件、换 package 这类重构，最好让生成的 RTL 逐字节不变（例如抽同步方法）；变了就跑完整回归。把 `try` / `catch` 改写成 `Escape` 时，状态 enum 和 `comb_state` 应当和改写前相同（条件换成了名字、`if` 两臂可能对调），先比对这两段再跑回归。
 
 ## 7. 坑
 
@@ -76,5 +78,5 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 | 旧的 `.sv` 还在 filelist 里 | `split` / `file` 改了以后要手动删旧文件、改 filelist |
 | IP 仓库里重新生成结果和开发版不同 | `tools/autowire/autowire.js` 没重建 |
 | 软件写 RWW 寄存器后 helper 拥有的字段被清掉 | 总线写覆盖整个寄存器；软件读-改-写 |
-| 改了 DSL 动作，外部依赖的 `action.*` 成员消失 | 只依赖 `enter_<S>`（`exportAction` / `exportState` 会强制生成），不依赖 `leave_*` / `A_to_B` / `keep_*` |
+| 改了 DSL 动作，外部依赖的 `action.*` 成员消失 | 只依赖 `action_o.enter.<S>` / `action_o.leave.<S>`（`exportAction` 时每个状态都有一位），不依赖 `move`（`A_to_B` / `keep_*`）和 `border` 的成员 |
 | 开关关掉的那一拍仍收进一条请求 | 旧版生成器在 `Escape` 生效那一拍仍拉着 push / pop 的 vld / rdy；现在生成 `(state_val == S) & !c`，重新生成即可 |

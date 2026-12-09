@@ -12,6 +12,7 @@ import type {
 import {
 	AWAIT_IS_STATE,
 	atom,
+	condSignal,
 	type ExprCx,
 	evalSig,
 	intLit,
@@ -59,18 +60,26 @@ import type {
 } from "./model.ts";
 import { checkSvId, Src, upperSnake } from "./source.ts";
 
-/** `Escape(c);` as a statement. */
+type Call = Expression & { type: "CallExpression" };
+
+/** `Escape(...)` as a call expression. */
 function escapeCall(
-	s: Statement | undefined,
+	e: Node | null | undefined,
 	builtins: Map<string, string>,
-): (Expression & { type: "CallExpression" }) | undefined {
-	const e = s?.type === "ExpressionStatement" ? s.expression : undefined;
+): Call | undefined {
 	return e?.type === "CallExpression" &&
 		e.callee.type === "Identifier" &&
 		builtins.get(e.callee.name) === "Escape"
 		? e
 		: undefined;
 }
+
+const ESCAPE_FORM =
+	"await Escape(c, task) takes a 1-bit signal and one task: x.wait(v), x.push(v), x.pop(), a sub-FSM call or another Escape (§3.7)";
+const NO_TRY =
+	"try / catch is gone (2.10.0): write await Escape(c, task); every state of the task leaves to the next statement while c holds, and if (c) { ... } there is the handler (§3.7)";
+const NO_RAISE =
+	"throw Raise() is gone (2.10.0): branch around the Escape call, or return from the guarded sub-FSM (§3.7)";
 
 interface Frame {
 	kind: "loop" | "block";
@@ -224,8 +233,10 @@ export class BodyCompiler {
 	private readonly callers: CallerBinding[] = [];
 	private readonly servers: FsmMethod[] = [];
 	private methodName = "";
-	/** Enclosing try blocks, outermost first: their escapes and the catch entry. */
-	private regions: { escapes: EscapeExit[]; handler: CNode }[] = [];
+	/** Enclosing Escape calls, outermost first (§3.7). */
+	private regions: EscapeExit[] = [];
+	/** Escape names whose gate wire name `esc_<name>` is claimed. */
+	private readonly escNames = new Set<string>();
 
 	constructor(
 		unit: Unit,
@@ -423,7 +434,9 @@ export class BodyCompiler {
 			if (prev !== undefined)
 				this.src.fail(
 					s.node,
-					`state ${prev || s.name} and this state both become ${s.name} in upper case`,
+					prev === s.label
+						? `state ${s.name} is declared twice: label the call that inlines it, its states become <LABEL>_${upperSnake(s.label)} (§5)`
+						: `state ${prev || s.name} and this state both become ${s.name} in upper case`,
 				);
 			upper.set(s.name, s.label);
 			s.member = m.options.statePrefix
@@ -802,54 +815,85 @@ export class BodyCompiler {
 			: this.stmt(s, k);
 	}
 
-	/** Escape exits of a new state: every enclosing try block, outermost first (§3.7). */
+	/** Escape exits of a new state: every enclosing Escape call, outermost first (§3.7). */
 	private escapes(): EscapeExit[] {
-		return this.regions.flatMap((r) => r.escapes);
+		return [...this.regions];
 	}
 
-	/** `try { Escape(c); ... } catch { ... }` (§3.7). The catch is outside its own region. */
-	private tryStmt(s: Statement & { type: "TryStatement" }, k: CNode): CNode {
+	/** `[L:] [r =] await Escape(c, task)` (§3.7): every state of the task leaves to the
+	 *  statement after this one while c holds, before its own condition. c still holds
+	 *  in that cycle, so `if (c) { ... }` right after the call is the handler. */
+	private escape(
+		a: Call,
+		e: Expression,
+		stmt: Node,
+		k: CNode,
+		label: (Node & { type: "LabeledStatement" }) | undefined,
+		to: LetBinding | undefined,
+	): CNode {
 		const src: Src = this.src;
-		if (s.finalizer) src.fail(s.finalizer, "finally is not supported (§3.7)");
-		const h = s.handler;
-		if (!h) return src.fail(s, "a try block needs a catch (§3.7)");
-		if (h.param)
-			src.fail(
-				h.param,
-				"write catch { ... }: there is no exception value (§3.7)",
+		const [c, task] = a.arguments;
+		if (a.arguments.some((x) => x.type === "StringLiteral"))
+			return src.fail(
+				a,
+				"an Escape has no name argument: its name is its condition signal (§3.7)",
 			);
-		const handler = this.block(h.body.body, k);
-		const list = s.block.body;
-		const escapes: EscapeExit[] = [];
-		let i = 0;
-		for (; i < list.length; i++) {
-			const e = escapeCall(list[i], this.unit.builtins);
-			if (!e) break;
-			const [c, n] = e.arguments;
-			if (
-				e.arguments.length > 2 ||
-				!c ||
-				c.type === "SpreadElement" ||
-				c.type === "ArgumentPlaceholder" ||
-				(n !== undefined && n.type !== "StringLiteral")
-			)
-				return src.fail(
-					e,
-					'Escape(c) or Escape(c, "name") takes one condition and an optional name',
-				);
-			if (n) checkSvId(src, n, `esc_${n.value}`, "Escape name");
-			const [cond, needs] = this.cond(c as Expression);
-			if (needs.length > 0) src.fail(c, LET_LATE);
-			if (typeof cond === "boolean")
-				return src.fail(c, "the Escape condition is a constant");
-			escapes.push({ cond, to: handler, node: e, name: n?.value });
+		if (
+			a.arguments.length !== 2 ||
+			!c ||
+			!task ||
+			c.type === "SpreadElement" ||
+			c.type === "ArgumentPlaceholder" ||
+			task.type === "SpreadElement" ||
+			task.type === "ArgumentPlaceholder"
+		)
+			return src.fail(a, ESCAPE_FORM);
+		if (task.type === "AwaitExpression")
+			return src.fail(
+				task,
+				"pass the task itself, without await: await Escape(c, x.wait(1)) (§3.7)",
+			);
+		const [cond, needs] = this.cond(c);
+		if (needs.length > 0) src.fail(c, LET_LATE);
+		if (typeof cond === "boolean")
+			return src.fail(c, "the Escape condition is a constant");
+		const sig = condSignal(cond);
+		if (!sig)
+			return src.fail(
+				c,
+				"an Escape condition is one named 1-bit signal or its negation; name a compound condition first: const abort = a | b; (§3.7)",
+			);
+		const name = sig.neg ? `not_${sig.name}` : sig.name;
+		if (!this.escNames.has(name)) {
+			this.escNames.add(name);
+			this.claim(`esc_${name}`, c);
 		}
-		this.regions.push({ escapes, handler });
+		this.regions.push({ cond, to: k, node: a, name });
+		let entry: CNode;
 		try {
-			return this.block(list.slice(i), k);
+			entry = this.awaitArg(task, e, stmt, k, label, to, true);
 		} finally {
 			this.regions.pop();
 		}
+		// The code after the call reads c to tell an escape from a normal end, so the
+		// task must not end in the cycle it starts in (c may hold there by chance).
+		const seen = new Set<CNode>();
+		const ends = (n: CNode): boolean => {
+			if (n === k) return true;
+			if (n.k === "wait" || n.k === "end" || seen.has(n)) return false;
+			seen.add(n);
+			return n.k === "act"
+				? ends(n.next)
+				: n.k === "br"
+					? ends(n.yes) || ends(n.no)
+					: ends(n.to);
+		};
+		if (ends(entry))
+			src.fail(
+				task,
+				"a path through the guarded task has no state: the statements after the call could not tell it from an escape; guard only what always waits (§3.7)",
+			);
+		return entry;
 	}
 
 	/** Condition plus the let values it reads (checked when the state's exits expand). */
@@ -902,24 +946,9 @@ export class BodyCompiler {
 			case "ReturnStatement":
 				return this.return(s);
 			case "TryStatement":
-				return this.tryStmt(s, k);
-			case "ThrowStatement": {
-				const a = s.argument;
-				if (
-					a.type !== "CallExpression" ||
-					a.callee.type !== "Identifier" ||
-					this.unit.builtins.get(a.callee.name) !== "Raise" ||
-					a.arguments.length > 0
-				)
-					return src.fail(s, "throw takes Raise(): throw Raise() (§3.7)");
-				const r = this.regions.at(-1);
-				if (!r)
-					return src.fail(
-						s,
-						"throw Raise() needs an enclosing try block; in a catch it goes to the outer one (§3.7)",
-					);
-				return { k: "jump", to: r.handler, node: s };
-			}
+				return src.fail(s, NO_TRY);
+			case "ThrowStatement":
+				return src.fail(s, NO_RAISE);
 			case "ForStatement":
 			case "ForInStatement":
 			case "ForOfStatement":
@@ -1017,50 +1046,18 @@ export class BodyCompiler {
 			e.type === "AssignmentExpression" && e.right.type === "AwaitExpression";
 		const awaited = assign ? e.right : e;
 		if (awaited.type === "AwaitExpression") {
-			const a = awaited.argument;
 			const to = assign ? this.letTarget(e) : undefined;
-			const callee = a.type === "CallExpression" ? this.callee(a) : undefined;
-			if (callee && a.type === "CallExpression") {
-				if (callee.k === "sub" && callee.m.sync)
-					src.fail(
-						a,
-						`${callee.m.name} is not async: it has no states, call it as a statement without await or a label (§5)`,
-					);
-				return this.inline(callee, a, label, k, to, true);
-			}
-			if (isMethodCall(a, "call")) {
-				const cb = this.ref(a.callee.object);
-				if (cb?.k === "caller") return this.callerCall(cb, a, label, k, to);
-			}
-			if (isMethodCall(a, "push") || isMethodCall(a, "pop"))
-				return this.hs(a, stmt, k, label, to);
-			if (to)
-				src.fail(
-					e,
-					"only a pop or a sub-FSM call gives a value: r = await x.pop()",
-				);
-			if (isMethodCall(a, "wait")) return this.wait(a, stmt, k, label);
-			if (
-				isMethodCall(a) &&
-				a.callee.object.type === "Identifier" &&
-				a.callee.object.name === "Promise"
-			)
-				notYet(src, a, "Promise.all (§6.3)");
-			return src.fail(e, AWAIT_IS_STATE);
+			return this.awaitArg(awaited.argument, e, stmt, k, label, to, false);
 		}
-		if (e.type === "CallExpression" && e.callee.type === "Identifier") {
-			const b = this.unit.builtins.get(e.callee.name);
-			if (b === "Escape")
-				src.fail(e, "Escape(c) belongs at the start of a try block (§3.7)");
-			if (b === "Raise") src.fail(e, "write throw Raise() (§3.7)");
-		}
+		if (escapeCall(e, this.unit.builtins))
+			src.fail(e, `an Escape guards a task and is awaited: ${ESCAPE_FORM}`);
 		if (e.type === "CallExpression") {
 			const callee = this.callee(e);
 			if (callee) {
 				if (callee.k === "sub" ? !callee.m.sync : callee.m.async)
 					src.fail(e, "an async call is a state: write await (§5)");
 				if (label) src.fail(label, "a sync method has no states to name");
-				return this.inline(callee, e, undefined, k, undefined, false);
+				return this.inline(callee, e, undefined, k, undefined, false, false);
 			}
 		}
 		if (isMethodCall(e)) {
@@ -1136,6 +1133,50 @@ export class BodyCompiler {
 			e,
 			"unsupported statement: expected an await, x.pulse(), d.set(v) or an interface method call",
 		);
+	}
+
+	/** What `[L:] [r =] await <a>` waits for: a wait, a handshake, a call, or one of
+	 *  them under Escape (`guarded`: a sub-FSM call may then go without a label). */
+	private awaitArg(
+		a: Expression,
+		e: Expression,
+		stmt: Node,
+		k: CNode,
+		label: (Node & { type: "LabeledStatement" }) | undefined,
+		to: LetBinding | undefined,
+		guarded: boolean,
+	): CNode {
+		const src: Src = this.src;
+		const esc = escapeCall(a, this.unit.builtins);
+		if (esc) return this.escape(esc, e, stmt, k, label, to);
+		const callee = a.type === "CallExpression" ? this.callee(a) : undefined;
+		if (callee && a.type === "CallExpression") {
+			if (callee.k === "sub" && callee.m.sync)
+				src.fail(
+					a,
+					`${callee.m.name} is not async: it has no states, call it as a statement without await or a label (§5)`,
+				);
+			return this.inline(callee, a, label, k, to, true, guarded);
+		}
+		if (isMethodCall(a, "call")) {
+			const cb = this.ref(a.callee.object);
+			if (cb?.k === "caller") return this.callerCall(cb, a, label, k, to);
+		}
+		if (isMethodCall(a, "push") || isMethodCall(a, "pop"))
+			return this.hs(a, stmt, k, label, to);
+		if (to)
+			src.fail(
+				e,
+				"only a pop or a sub-FSM call gives a value: r = await x.pop()",
+			);
+		if (isMethodCall(a, "wait")) return this.wait(a, stmt, k, label);
+		if (
+			isMethodCall(a) &&
+			a.callee.object.type === "Identifier" &&
+			a.callee.object.name === "Promise"
+		)
+			notYet(src, a, "Promise.all (§6.3)");
+		return src.fail(e, AWAIT_IS_STATE);
 	}
 
 	/** `r = await ...`: r must be a `let` assigned only here. */
@@ -1668,7 +1709,7 @@ export class BodyCompiler {
 		if (this.regions.length > 0)
 			src.fail(
 				a,
-				`a Caller call cannot sit in a try block: an escape would leave ${cb.name}'s server mid-call (§3.7, §5.4)`,
+				`a Caller call cannot sit under an Escape: the escape would leave ${cb.name}'s server mid-call (§3.7, §5.4)`,
 			);
 		if (a.arguments.length > 1)
 			src.fail(a, `${cb.name}.call({ args }) takes one object`);
@@ -1825,11 +1866,13 @@ export class BodyCompiler {
 		k: CNode,
 		to: LetBinding | undefined,
 		awaited: boolean,
+		/** Under Escape: without a label the callee's states keep their own names. */
+		guarded: boolean,
 	): CNode {
 		const src: Src = this.src;
 		const name = this.calleeName(c);
 		const node = c.k === "sub" ? c.m.node : c.m;
-		if (awaited && !label)
+		if (awaited && !label && !guarded)
 			src.fail(
 				call,
 				`label the call: its states are named <LABEL>_<STATE> (§5)`,
@@ -1848,7 +1891,11 @@ export class BodyCompiler {
 			callee: name,
 			values: [],
 			result: to
-				? { sv: atom(""), width: 0, what: `the ${label?.label.name} call` }
+				? {
+						sv: atom(""),
+						width: 0,
+						what: `the ${label?.label.name ?? name} call`,
+					}
 				: undefined,
 		};
 		const fall: JumpNode = { k: "jump", to: k, node: call };

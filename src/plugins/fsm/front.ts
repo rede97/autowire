@@ -48,7 +48,6 @@ const BUILTINS: Record<string, true> = {
 	SvPackage: true,
 	SvFunction: true,
 	Escape: true,
-	Raise: true,
 	SvEnum: true,
 	ALWAYS_0: true,
 	ALWAYS_1: true,
@@ -253,6 +252,11 @@ async function importDecl(
 		const name = s.imported.name;
 		const local = s.local.name;
 		if (!from) {
+			if (name === "Raise")
+				src.fail(
+					s,
+					"Raise is gone (2.10.0): branch around the guarded task instead, if (!bad) await Escape(c, task); (§3.7)",
+				);
 			if (!BUILTINS[name]) src.fail(s, `${name} is not an fsm builtin`);
 			unit.builtins.set(local, name);
 			continue;

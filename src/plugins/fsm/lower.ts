@@ -4,7 +4,7 @@
 
 import type { Node } from "@babel/types";
 import { type Body, unread } from "./cfg.ts";
-import { svText } from "./expr.ts";
+import { svText, unNot } from "./expr.ts";
 import type {
 	Action,
 	BorderDef,
@@ -12,6 +12,7 @@ import type {
 	DffReg,
 	DriveRef,
 	Edge,
+	EscapeExit,
 	Exit,
 	Fsm,
 	FsmMethod,
@@ -29,6 +30,17 @@ import type { Src } from "./source.ts";
 
 const target = (a: Action) => (a.k === "pulse" ? a.port : a.dff);
 
+/** Conditions with a known value on a path, by the text of the tested expression. A
+ *  segment runs in one cycle, so a condition tested twice has one value: the escape
+ *  that left the state holds, the escapes before it and (on the normal exit) all of
+ *  them do not, the state's own leave condition holds. */
+type Known = ReadonlyMap<string, boolean>;
+
+function knowing(known: Known, cond: Sv, value: boolean): Known {
+	const { e, neg } = unNot(cond);
+	return new Map([...known, [svText(e), value !== neg]]);
+}
+
 /** `live`: let values produced earlier in this segment (a pop state, an inlined return). */
 function expand(
 	src: Src,
@@ -40,6 +52,8 @@ function expand(
 	last: Node | undefined,
 	edges: Edge[],
 	live: ReadonlySet<LetSource>,
+	known: Known,
+	escaped: boolean,
 ): Tree {
 	if (n.k === "wait") {
 		const edge: Edge = { from, to: n.state, acts };
@@ -63,7 +77,9 @@ function expand(
 		if (!live.has(s))
 			src.fail(
 				at,
-				`this reads the value of ${s.what} outside the segment that follows it; latch it with Dff.set(r) (§2.4)`,
+				escaped
+					? `an escape leaves ${from.name} without the value of ${s.what}: read it where the Escape condition is tested false, if (c) { ... } else { ... } (§3.7)`
+					: `this reads the value of ${s.what} outside the segment that follows it; latch it with Dff.set(r) (§2.4)`,
 			);
 	if (n.k === "jump" && n.miss) src.fail(n.node, n.miss);
 	let t: Tree;
@@ -84,17 +100,38 @@ function expand(
 			last,
 			edges,
 			live,
+			known,
+			escaped,
 		);
 	} else if (n.k === "br") {
-		t = {
-			k: "if",
-			cond: n.cond,
-			yes: expand(src, method, n.yes, from, acts, path, last, edges, live),
-			no: expand(src, method, n.no, from, acts, path, last, edges, live),
-		};
+		const { e, neg } = unNot(n.cond);
+		const value = known.get(svText(e));
+		const go = (to: CNode, k: Known) =>
+			expand(src, method, to, from, acts, path, last, edges, live, k, escaped);
+		t =
+			value !== undefined
+				? go(value !== neg ? n.yes : n.no, known)
+				: {
+						k: "if",
+						cond: n.cond,
+						yes: go(n.yes, knowing(known, n.cond, true)),
+						no: go(n.no, knowing(known, n.cond, false)),
+					};
 	} else {
 		const next = n.produces ? new Set([...live, n.produces]) : live;
-		t = expand(src, method, n.to, from, acts, path, n.node, edges, next);
+		t = expand(
+			src,
+			method,
+			n.to,
+			from,
+			acts,
+			path,
+			n.node,
+			edges,
+			next,
+			known,
+			escaped,
+		);
 	}
 	path.delete(n);
 	return t;
@@ -108,24 +145,20 @@ function tintKey(t: TintTree): string {
 	return `I(${svText(t.cond)}?${tintKey(t.yes)}:${tintKey(t.no)})`;
 }
 
-/** Recognize `sig == CONST` where CONST is a sized literal or `pkg::ENUM_MEMBER`. */
-function isConstAtom(e: Sv): boolean {
-	if (e.k !== "atom") return false;
-	return /^\d+'[bdho][0-9a-fA-F_]+$/.test(e.text) || e.text.includes("::");
-}
-
-function eqConst(e: Sv): { lhs: string; val: string } | null {
+/** `sig == CONST`: CONST is a sized literal or an enum member, compared by value. */
+function eqConst(e: Sv): { lhs: string; val: bigint } | null {
 	if (e.k !== "bin" || e.op !== "==") return null;
-	if (isConstAtom(e.r) && !isConstAtom(e.l))
-		return { lhs: svText(e.l), val: svText(e.r) };
-	if (isConstAtom(e.l) && !isConstAtom(e.r))
-		return { lhs: svText(e.r), val: svText(e.l) };
+	const value = (x: Sv) => (x.k === "atom" ? x.value : undefined);
+	const l = value(e.l);
+	const r = value(e.r);
+	if (r !== undefined && l === undefined) return { lhs: svText(e.l), val: r };
+	if (l !== undefined && r === undefined) return { lhs: svText(e.r), val: l };
 	return null;
 }
 
 /** True when every non-`none` path in `t` is guarded by `lhs == V` with `V != val`.
  *  Then `if (lhs == val) none else t` is 4-state identical to `t`. */
-function guardedByOtherConst(t: TintTree, lhs: string, val: string): boolean {
+function guardedByOtherConst(t: TintTree, lhs: string, val: bigint): boolean {
 	if (t.k === "none") return true;
 	if (t.k === "write") return false;
 	const eq = eqConst(t.cond);
@@ -237,11 +270,9 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 		const s = queue.shift() as State;
 		const before = edges.length;
 		// An escape leaves without the handshake: no let value of S is live (§3.7).
-		const escapes = s.escapes.map((e) => ({
-			cond: e.cond,
-			name: e.name,
-			node: e.node,
-			tree: expand(
+		let known: Known = new Map();
+		const escapes = s.escapes.map((e) => {
+			const tree = expand(
 				src,
 				m.node,
 				e.to,
@@ -251,8 +282,13 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 				e.node,
 				edges,
 				new Set(),
-			),
-		}));
+				knowing(known, e.cond, true),
+				true,
+			);
+			known = knowing(known, e.cond, false);
+			return { cond: e.cond, exit: e, tree };
+		});
+		if (typeof s.cond !== "boolean") known = knowing(known, s.cond, true);
 		const tree =
 			s.cond === false
 				? null
@@ -266,6 +302,8 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 						undefined,
 						edges,
 						new Set(s.produces ? [s.produces] : []),
+						known,
+						false,
 					);
 		exits.set(s, { escapes, tree });
 		for (const e of edges.slice(before))
@@ -299,17 +337,17 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 		outPairs.get(e.from)?.add(k);
 	}
 
-	// Build region-level escape border candidates from Escape AST nodes.
-	// Each candidate covers >= 2 source states leaving an Escape region to the same
-	// target state (or all targets of that Escape).
+	// Region-level border candidates. Per Escape call: every pair it leaves by, and
+	// its pairs into one state when it reaches several. Per state: the pairs every
+	// escape enters it by, when two or more escapes do (one landing point in the source).
 	interface BorderCand {
 		key: string;
 		baseName: string;
 		pairs: Set<string>;
 	}
-	const escByNode = new Map<
-		Node,
-		{ name?: string; cond: Sv; byTo: Map<State, Set<string>>; all: Set<string> }
+	const byEscape = new Map<
+		EscapeExit,
+		{ name: string; byTo: Map<State, Set<string>>; all: Set<string> }
 	>();
 	const collectLeaves = (t: Tree, out: Set<State>) => {
 		if (t.k === "leaf") out.add(t.edge.to);
@@ -322,10 +360,10 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 		const exit = exits.get(s);
 		if (!exit) continue;
 		for (const e of exit.escapes) {
-			let rec = escByNode.get(e.node);
+			let rec = byEscape.get(e.exit);
 			if (!rec) {
-				rec = { name: e.name, cond: e.cond, byTo: new Map(), all: new Set() };
-				escByNode.set(e.node, rec);
+				rec = { name: e.exit.name, byTo: new Map(), all: new Set() };
+				byEscape.set(e.exit, rec);
 			}
 			const tos = new Set<State>();
 			collectLeaves(e.tree, tos);
@@ -342,33 +380,26 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 		}
 	}
 	const borderCands: BorderCand[] = [];
-	let anonEsc = 0;
-	for (const rec of escByNode.values()) {
-		const condText = svText(rec.cond);
-		const base = rec.name
-			? rec.name
-			: /^\w+$/.test(condText)
-				? condText
-				: `esc_${anonEsc++}`;
-		if (rec.all.size >= 2) {
-			borderCands.push({
-				key: `all:${[...rec.all].sort().join(",")}`,
-				baseName: base,
-				pairs: rec.all,
-			});
-		}
-		if (rec.byTo.size > 1) {
-			for (const [to, set] of rec.byTo) {
-				if (set.size >= 2) {
-					borderCands.push({
-						key: `to:${to.index}:${[...set].sort().join(",")}`,
-						baseName: `${base}_to_${to.name}`,
-						pairs: set,
-					});
-				}
-			}
+	// One candidate per distinct set of pairs: the first name wins.
+	const addCand = (baseName: string, pairs: Set<string>) => {
+		if (pairs.size < 2) return;
+		const key = [...pairs].sort().join(",");
+		if (!borderCands.some((c) => c.key === key))
+			borderCands.push({ key, baseName, pairs });
+	};
+	const into = new Map<State, { pairs: Set<string>; escapes: number }>();
+	for (const rec of byEscape.values()) {
+		addCand(rec.name, rec.all);
+		for (const [to, set] of rec.byTo) {
+			if (rec.byTo.size > 1) addCand(`${rec.name}_to_${to.name}`, set);
+			const u = into.get(to) ?? { pairs: new Set<string>(), escapes: 0 };
+			for (const pk of set) u.pairs.add(pk);
+			u.escapes++;
+			into.set(to, u);
 		}
 	}
+	for (const [to, u] of into)
+		if (u.escapes >= 2) addCand(`esc_to_${to.name}`, u.pairs);
 	// Larger region covers first.
 	borderCands.sort((a, b) => b.pairs.size - a.pairs.size);
 

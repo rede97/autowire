@@ -2,6 +2,17 @@
 
 版本号和 GitHub Release 说明以本文件最上面一条 `## [x.y.z] - YYYY-MM-DD` 为准。`package.json` 的 `version` 必须和它相同。`hdxml` 是独立项目（[`rede97/hdxml`](https://github.com/rede97/hdxml)），用自己的版本，本文件只记录 `hdxml-version.txt` 钉的版本变化。
 
+## [2.10.0] - 2026-12-10
+
+- **破坏性：fsm 出错出口改为函数式 `Escape`，`try` / `catch` / `Raise` 删除**：写法是 `[L:] [r =] await Escape(c, 任务)`，任务是一个等待（`x.wait(v)`）、一次 `push` / `pop`、一个子状态机或接口方法调用，或者另一个 `Escape(...)`，写在参数里、不带 `await`。`c` 成立时任务里的每个状态都离开到调用后面的语句，优先于状态自己的离开条件，外层 `Escape` 优先；任务的返回值照常传出。紧跟调用的 `if (c) { ... }` 就是处理流程：出错那一拍 `c` 仍成立，任务自己结束时编译器已知 `c` 不成立。`try` / `catch`、`throw`、`import { Raise }` 现在是编译期错误；原来的 `throw Raise()` 用普通分支绕开调用。改写对照表见 [`docs/state/async-fsm.md`](docs/state/async-fsm.md) §3.7。
+- **破坏性：`Escape` 的条件必须是一个有名字的 1 位信号或其取反**：复合条件先写成 `const abort = a | b;`（生成 `assign abort = ...`），再 `Escape(abort, ...)`。名字参数 `Escape(c, "name")` 删除，名字就是信号名（取反时是 `not_<信号>`），用在 `action.border.<名字>` 和握手门控线 `esc_<名字>` 上；`esc_<序号>` 不再出现。
+- **fsm `Escape` 的其他规则**：被保护的子状态机调用可以不写标签，状态名就是子状态机里的名字（同一个子状态机不带标签展开两次时报重名）；任务的每条路径必须经过状态；出错出口上读任务的值（例如被打断的 `pop` 的数据）报错；`Caller` 调用不能放在 `Escape` 里。
+- **fsm 已知条件裁剪**：展开去向时，出错出口上已知这一层的条件成立、更外层的不成立，正常出口上已知各层条件都不成立、状态自己的离开条件成立，同一段里先判断过的分支保持取值；所以 `if (c)` 处理流程只出现在出错出口上，不产生多余的边。
+- **破坏性：fsm `action` 只含用到的 `enter` / `leave`**：`<模块名>_enter_t` / `_leave_t` 只为有动作消费的状态生成成员（`exportAction` 时仍然每个状态一位）。`<模块名>_build_action` 直接从 `cur` / `nxt` / `move` 写每个成员（`a.enter.T = (nxt == T);`），参数只留用到的；`<模块名>_state_flags_t`、`<模块名>_decode_state` 和模块里的 `lint_off UNUSEDSIGNAL` 不再生成。
+- **fsm 落在同一个状态的出错出口共用一个 border**：两个以上 `Escape` 进入同一个状态 `T`、动作在这些出口上都执行时，生成 `action.border.esc_to_<T>`，不再是几个 border 相或。
+- **fsm 动作合并按值比较**：判断两处写入是否同值、几个常量条件是否互斥时比较数值而不是文本（`4'd3` 与 `4'h3` 是同一个值）。
+- **fsm 生成格式**：单行 `assign` 里嵌套的 `?:` 加括号。超过 100 列的赋值和 `if` 条件按最外层的 `?:`、`|`、`&` 折行，只加换行；`unique case (1'b1)` 的一行超过 100 列时赋值写在 case 项下一行；push 的拼接赋值超过 100 列时改为每个字段一条赋值；`build_action` 的成员行和 `assign action` 超过 100 列时在 `=` 后换行；动作出处注释在 ` /` 处折行。
+- **fsm 差分等价测试**：`test/fsm-equiv.test.ts` 把现在生成的 RTL 和冻结的参考 RTL（`test/fixtures/fsm/ref/`，2.9.13 的输出）并排例化，同一组随机激励下逐拍比较所有输出和状态寄存器，并要求覆盖每个状态；另有一轮把两边的状态寄存器同时改写成随机状态。Verilator 为主，iverilog 另跑一遍四态比较。
 ## [2.9.13] - 2026-12-09
 
 - **破坏性：fsm 控制信号改为规范化 `action`**：`<模块名>_action_t` 变成 `{ enter, leave[, move][, border] }`。`action.enter.<S>` / `action.leave.<S>` 对每个状态各有一位（成员名是 enum 成员名，带 `statePrefix`）；`action.move.<A>_to_<B>` / `keep_<S>` 只含被动作用到的边；`action.border.<名字>` 汇总同一个 `Escape` 的多个出错出口。旧的 `action.enter_S` / `leave_S` / `A_to_B` 成员不再生成，用了 `exportAction` 的外部逻辑要改成 `action_o.enter.<S>`。package 里新增 `<模块名>_state_flags_t`、`<模块名>_decode_state` 和 `<模块名>_build_action`；模块内的 `action` 声明包在 `/* verilator lint_off UNUSEDSIGNAL */` 里（导出 `action_o` 时不加）（[`docs/state/async-fsm.md`](docs/state/async-fsm.md) §3.6、§6.5）。

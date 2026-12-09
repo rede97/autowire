@@ -1,7 +1,7 @@
 // Fsm → SystemVerilog (§6.5, §7). One file per @FsmGroup: per state machine a
-// package with the state enum, state flags, decoder and normalized action struct,
-// and a module with one always_comb (next state and state_move), one always_ff
-// for the state register and one per Dff. Every always block is named: comb_<x> / ff_<x>.
+// package with the state enum, the normalized action struct and its builder, and a
+// module with one always_comb (next state and state_move), one always_ff for the
+// state register and one per Dff. Every always block is named: comb_<x> / ff_<x>.
 
 import { lit, svText, valName } from "./expr.ts";
 import type {
@@ -38,7 +38,8 @@ function printSts(sts: St[], ind: string, out: string[]) {
 	const flush = () => {
 		if (run.length === 0) return;
 		const w = Math.max(...run.map((a) => a.lhs.length));
-		for (const a of run) out.push(`${ind}${a.lhs.padEnd(w)} = ${a.rhs};`);
+		for (const a of run)
+			out.push(...wrapRhs(`${ind}${a.lhs.padEnd(w)} = `, a.rhs));
 		run = [];
 	};
 	for (const s of sts) {
@@ -48,13 +49,9 @@ function printSts(sts: St[], ind: string, out: string[]) {
 		}
 		flush();
 		s.arms.forEach((a, j) => {
-			const head =
-				j === 0
-					? `if (${a.cond})`
-					: a.cond === null
-						? "else"
-						: `else if (${a.cond})`;
-			out.push(`${ind}${j === 0 ? "" : "end "}${head} begin`);
+			const pre = `${ind}${j === 0 ? "" : "end else "}`;
+			if (a.cond === null) out.push(`${ind}end else begin`);
+			else ifHead(`${pre}if (`, a.cond, out);
 			printSts(a.body, `${ind}  `, out);
 		});
 		out.push(`${ind}end`);
@@ -62,8 +59,24 @@ function printSts(sts: St[], ind: string, out: string[]) {
 	flush();
 }
 
-/** The DSL text a statement comes from, as a comment line above it. */
-const above = (c?: string) => (c ? [`  // ${c}`] : []);
+/** The DSL text a statement comes from, as comment lines above it. Several actions
+ *  are separated by ` / `; a long list wraps there, each unfinished line ends in `/`. */
+function above(c?: string): string[] {
+	if (!c) return [];
+	const out: string[] = [];
+	let line = "";
+	for (const part of c.split(" / ")) {
+		if (line === "") line = part;
+		else if (`  // ${line} / ${part} /`.length < 100)
+			line = `${line} / ${part}`;
+		else {
+			out.push(`  // ${line} /`);
+			line = part;
+		}
+	}
+	out.push(`  // ${line}`);
+	return out;
+}
 
 const range = (w: number) => (w === 1 ? "" : `[${w - 1}:0]`);
 const ors = (sigs: string[]) => [...new Set(sigs)].join(" | ");
@@ -77,19 +90,9 @@ function driveText(d: DriveRef): string {
 	return `action.move.${d.move.name}`;
 }
 
-/** `if (a | b | c) begin`, one OR term per line when the line would pass 100 columns. */
-function ifHead(head: string, cond: string, out: string[]) {
-	const parts = topOrs(cond);
-	const one = `${head}${cond}) begin`;
-	if (parts.length < 2 || one.length < 100) {
-		out.push(one);
-		return;
-	}
-	const pad = " ".repeat(head.length - 2);
-	out.push(`${head}${parts[0]}`);
-	parts.slice(1).forEach((p, i) => {
-		out.push(`${pad}| ${p}${i === parts.length - 2 ? ") begin" : ""}`);
-	});
+/** `if (<cond>) begin`, wrapped like a right-hand side when it would pass 100 columns. */
+function ifHead(head: string, cond: string, out: string[], tail = ") begin") {
+	out.push(...wrapRhs(head, cond, tail));
 }
 
 /** `always_ff ... begin : ff_<name>`: reset value, then `next` when `set` (no `set`: every cycle). */
@@ -109,7 +112,7 @@ function ffBlock(
 	];
 	if (set) ifHead("    end else if (", set, out);
 	else out.push("    end else begin");
-	out.push(`      ${q} <= ${next};`, "    end", "  end");
+	out.push(...wrapRhs(`      ${q} <= `, next), "    end", "  end");
 	return out;
 }
 
@@ -234,7 +237,7 @@ function nextState(f: Fsm, needMove: boolean): string[] {
 							`${ind}  ${labels[i]}${i + 1 < labels.length ? "," : ":"}`,
 						);
 				}
-				out.push(`${ind}    if (${svText(b.cond)}) begin`);
+				ifHead(`${ind}    if (`, svText(b.cond), out);
 				printSts(emitDecision(b.dec), `${ind}      `, out);
 				out.push(`${ind}    end else begin`);
 				emitGroup(b.states, depth + 1, `${ind}      `, false, out);
@@ -265,16 +268,23 @@ function nextState(f: Fsm, needMove: boolean): string[] {
 	return out;
 }
 
+/** One assignment of a driver; `lhs` may carry its alignment padding. */
+type Asg = { lhs: string; op: "=" | "<="; rhs: string };
+
+const asgText = (a: Asg) => `${a.lhs} ${a.op} ${a.rhs};`;
+const asgLines = (ind: string, a: Asg) =>
+	wrapRhs(`${ind}${a.lhs} ${a.op} `, a.rhs);
+
 /** Print a tinted write tree as standard SV if / else if / else statements. */
 function printTint(
 	t: TintTree,
-	stmt: (v: string) => string[],
+	stmt: (v: string) => Asg[],
 	ind: string,
 	out: string[],
 ) {
 	if (t.k === "none") return;
 	if (t.k === "write") {
-		for (const line of stmt(svText(t.value))) out.push(`${ind}${line}`);
+		for (const a of stmt(svText(t.value))) out.push(...asgLines(ind, a));
 		return;
 	}
 	// Flatten else-if chains.
@@ -286,29 +296,29 @@ function printTint(
 	}
 	if (cur.k !== "none") arms.push({ cond: null, body: cur });
 	arms.forEach((a, i) => {
-		const head =
-			i === 0
-				? `if (${svText(a.cond as Sv)})`
-				: a.cond === null
-					? "else"
-					: `else if (${svText(a.cond)})`;
 		const prevNone = i > 0 && arms[i - 1]?.body.k === "none";
-		const prefix = i === 0 ? "" : prevNone ? "" : "end ";
-		if (a.body.k === "none") {
-			out.push(`${ind}${prefix}${head} ;`);
-			return;
-		}
-		out.push(`${ind}${prefix}${head} begin`);
+		const pre = `${ind}${i === 0 || prevNone ? "" : "end "}`;
+		const tail = a.body.k === "none" ? " ;" : " begin";
+		if (a.cond === null) out.push(`${pre}else${tail}`);
+		else
+			ifHead(
+				`${pre}${i === 0 ? "" : "else "}if (`,
+				svText(a.cond),
+				out,
+				`)${tail}`,
+			);
+		if (a.body.k === "none") return;
 		printTint(a.body, stmt, `${ind}  `, out);
 		if (i === arms.length - 1) out.push(`${ind}end`);
 	});
 }
 
 /** `unique case (1'b1)` over normalized action rows (mutually exclusive per cycle);
- *  a single conditional row uses a direct `if (<drives>) begin ... end`. */
+ *  a single conditional row uses a direct `if (<drives>) begin ... end`. A row that
+ *  would pass 100 columns puts its statement under its label. */
 function planCase(
 	rows: TargetRow[],
-	stmt: (v: string) => string[],
+	stmt: (v: string) => Asg[],
 	ind: string,
 ): string[] {
 	if (rows.length === 1) {
@@ -321,65 +331,45 @@ function planCase(
 		return out;
 	}
 	const items = rows.map((r) => ({
+		label: `${ind}  ${r.drives.map(driveText).join(", ")}:`,
 		labels: r.drives.map(driveText),
 		tint: r.tint,
+		sts: r.tint.k === "write" ? stmt(svText(r.tint.value)) : [],
 	}));
-	const hasCond = items.some((r) => r.tint.k !== "write");
-	const labelStr = (ls: string[]) => `${ls.join(", ")}:`;
-	const tall =
-		hasCond ||
-		items.some(
-			(r) =>
-				r.tint.k === "write" &&
-				(stmt(svText(r.tint.value)).length > 1 ||
-					`${ind}  ${labelStr(r.labels)} ${stmt(svText(r.tint.value))[0]}`
-						.length >= 100),
-		);
+	const oneLine = (r: (typeof items)[number]) =>
+		`${r.label} ${asgText(r.sts[0] as Asg)}`;
+	const tall = items.some(
+		(r) => r.tint.k !== "write" || r.sts.length > 1 || oneLine(r).length >= 100,
+	);
 	const out = [`${ind}unique case (1'b1)`];
 	if (!tall) {
 		const lw = Math.max(
-			"default:".length,
-			...items.map((r) => labelStr(r.labels).length),
+			`${ind}  default:`.length,
+			...items.map((r) => r.label.length),
 		);
-		for (const r of items) {
-			const v = svText((r.tint as TintTree & { k: "write" }).value);
-			out.push(`${ind}  ${labelStr(r.labels).padEnd(lw)} ${stmt(v)[0]}`);
-		}
-		out.push(`${ind}  ${"default:".padEnd(lw)} ;`, `${ind}endcase`);
+		for (const r of items)
+			out.push(`${r.label.padEnd(lw)} ${asgText(r.sts[0] as Asg)}`);
+		out.push(`${`${ind}  default:`.padEnd(lw)} ;`, `${ind}endcase`);
 		return out;
 	}
 	for (const r of items) {
-		const single =
-			r.labels.length === 1 || `${ind}  ${labelStr(r.labels)}`.length < 100;
-		const firstLine = single
-			? `${ind}  ${labelStr(r.labels)}`
-			: r.labels.map(
-					(x, i) => `${ind}  ${x}${i + 1 < r.labels.length ? "," : ":"}`,
-				);
-		if (r.tint.k === "write") {
-			const lines = stmt(svText(r.tint.value));
-			if (lines.length === 1) {
-				if (Array.isArray(firstLine)) {
-					out.push(...firstLine, `${ind}    ${lines[0]}`);
-				} else {
-					out.push(`${firstLine} ${lines[0]}`);
-				}
-			} else {
-				if (Array.isArray(firstLine)) {
-					out.push(
-						...firstLine.slice(0, -1),
-						`${firstLine[firstLine.length - 1]} begin`,
+		const label =
+			r.labels.length === 1 || r.label.length < 100
+				? [r.label]
+				: r.labels.map(
+						(x, i) => `${ind}  ${x}${i + 1 < r.labels.length ? "," : ":"}`,
 					);
-				} else {
-					out.push(`${firstLine} begin`);
-				}
-				for (const l of lines) out.push(`${ind}    ${l}`);
-				out.push(`${ind}  end`);
-			}
-		} else {
-			if (Array.isArray(firstLine)) out.push(...firstLine);
-			else out.push(firstLine);
+		if (r.tint.k !== "write") {
+			out.push(...label);
 			printTint(r.tint, stmt, `${ind}    `, out);
+		} else if (r.sts.length > 1) {
+			out.push(...label.slice(0, -1), `${label.at(-1)} begin`);
+			for (const a of r.sts) out.push(...asgLines(`${ind}    `, a));
+			out.push(`${ind}  end`);
+		} else if (label.length === 1 && oneLine(r).length < 100) {
+			out.push(oneLine(r));
+		} else {
+			out.push(...label, ...asgLines(`${ind}    `, r.sts[0] as Asg));
 		}
 	}
 	out.push(`${ind}  default: ;`, `${ind}endcase`);
@@ -397,36 +387,27 @@ function notSv(c: string): string {
 }
 
 /** The escape gate of a waiting state: its escape conditions or-ed, none when the
- *  state is in no try block (§3.7). */
+ *  state is under no Escape (§3.7). */
 function escOf(s: State): string | undefined {
 	const esc = s.escapes.map((e) => svText(e.cond));
 	if (esc.length === 0) return undefined;
 	return esc.length === 1 ? (esc[0] as string) : esc.map(paren).join(" | ");
 }
 
-/** One wire per distinct escape gate of the waiting handshakes that is more than a
- *  plain or negated signal, so every vld / rdy line names the gate instead of
- *  repeating the expression (§3.7). */
+/** One wire per distinct escape gate of the waiting handshakes that or-s several
+ *  conditions, named after the innermost Escape: `esc_<name>` (§3.7). */
 function escWires(f: Fsm): Map<string, string> {
 	const m = new Map<string, string>();
 	const taken = new Set<string>();
-	let unnamed = 0;
 	const ends = f.chans.flatMap((c) => [c.tx, c.rx]);
 	for (const p of [...f.ports, ...ends]) {
 		if ((p.k !== "push" && p.k !== "pop") || p.byInst) continue;
 		for (const s of p.sites) {
 			const e = escOf(s.state);
 			if (e === undefined || /^!?\w+$/.test(e) || m.has(e)) continue;
-			const inner = s.state.escapes.at(-1);
-			const cond = inner ? svText(inner.cond) : "";
-			const base = inner?.name
-				? `esc_${inner.name}`
-				: /^\w+$/.test(cond)
-					? `esc_${cond}`
-					: undefined;
+			const base = `esc_${s.state.escapes.at(-1)?.name ?? ""}`;
 			let name = base;
-			for (let i = 1; name === undefined || taken.has(name); i++)
-				name = base === undefined ? `esc_${unnamed++}` : `${base}_${i}`;
+			for (let i = 1; taken.has(name); i++) name = `${base}_${i}`;
 			taken.add(name);
 			m.set(e, name);
 		}
@@ -468,29 +449,53 @@ function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 	const lhs = [`${p.name}_vld`, ...plain.map((x) => x.lhs)];
 	const cat = (xs: string[]) =>
 		xs.length === 1 ? xs[0] : `{${xs.join(", ")}}`;
-	const row = (i: number) => {
-		const s = [
-			`${cat(lhs)} = ${cat([stay[i] ?? "1'b1", ...plain.map((x) => x.vals[i] as string)])};`,
-			...enums.map((x) => `${x.lhs} = ${x.vals[i]};`),
-		];
-		return s.length === 1 ? (s[0] as string) : `begin ${s.join(" ")} end`;
-	};
 	const kw = Math.max(
 		"default:".length,
 		...p.sites.map((s) => s.state.member.length + 1),
 	);
+	const rhs = (i: number) => [
+		stay[i] ?? "1'b1",
+		...plain.map((x) => x.vals[i] as string),
+	];
+	// One concatenation per state; past 100 columns, one assignment per field.
+	const wide = p.sites.some(
+		(_, i) => `        ${cat(lhs)} = ${cat(rhs(i))};`.length >= 100,
+	);
+	const lw = Math.max(...lhs.map((l) => l.length));
+	const row = (i: number): string[] => {
+		const s: Asg[] = [
+			...(wide
+				? lhs.map(
+						(l, j): Asg => ({
+							lhs: l.padEnd(lw),
+							op: "=",
+							rhs: rhs(i)[j] as string,
+						}),
+					)
+				: [{ lhs: `${cat(lhs)}`, op: "=", rhs: `${cat(rhs(i))}` } as Asg]),
+			...enums.map((x): Asg => ({ lhs: x.lhs, op: "=", rhs: `${x.vals[i]}` })),
+		];
+		const label = `${(p.sites[i] as HsPort["sites"][number]).state.member}:`;
+		const one = `      ${label.padEnd(kw)} ${s.length === 1 ? asgText(s[0] as Asg) : `begin ${s.map(asgText).join(" ")} end`}`;
+		if (one.length < 100) return [one];
+		return [
+			`      ${label} begin`,
+			...s.flatMap((a) => asgLines("        ", a)),
+			"      end",
+		];
+	};
 	return [
 		{
 			k: "raw",
 			lines: [
 				...above(c),
 				`  always_comb begin : comb_${p.name}`,
-				`    ${cat(lhs)} = '0;`,
+				...(wide
+					? lhs.map((l) => `    ${l.padEnd(lw)} = '0;`)
+					: [`    ${cat(lhs)} = '0;`]),
 				...enums.map((x) => `    ${x.lhs} = ${constOf(x.m, 0n)};`),
 				"    case (state_val)",
-				...p.sites.map(
-					(s, i) => `      ${`${s.state.member}:`.padEnd(kw)} ${row(i)}`,
-				),
+				...p.sites.flatMap((_, i) => row(i)),
 				`      ${"default:".padEnd(kw)} ;`,
 				"    endcase",
 				"  end",
@@ -512,7 +517,9 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 				items.push({ k: "asg", lhs: p.name, rhs: constOf(p, 0n), c });
 			} else if (rows.length === 1 && rows[0]?.tint.k === "write") {
 				const en = ors(rows[0].drives.map(driveText));
-				const val = svText(rows[0].tint.value);
+				const v = rows[0].tint.value;
+				const val =
+					v.k === "tern" || v.k === "sel" ? `(${svText(v)})` : svText(v);
 				const rhs =
 					p.width === 1 && !p.enum && val === "1'b1"
 						? en
@@ -527,7 +534,11 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 						...above(c),
 						`  always_comb begin : comb_${p.name}`,
 						`    ${p.name} = ${constOf(p, 0n)};`,
-						...planCase(rows, (v) => [`${p.name} = ${v};`], "    "),
+						...planCase(
+							rows,
+							(v) => [{ lhs: p.name, op: "=", rhs: v }],
+							"    ",
+						),
 						"  end",
 					],
 				});
@@ -563,7 +574,10 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 						`    ${n.padEnd(w)} = ${constOf(p, 0n)};`,
 						...planCase(
 							rows,
-							(v) => [`${s.padEnd(w)} = 1'b1;`, `${n.padEnd(w)} = ${v};`],
+							(v) => [
+								{ lhs: s.padEnd(w), op: "=", rhs: "1'b1" },
+								{ lhs: n.padEnd(w), op: "=", rhs: v },
+							],
 							"    ",
 						),
 						"  end",
@@ -594,7 +608,7 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 					"    if (!rst_n) begin",
 					`      ${q} <= ${constOf(p, p.reset)};`,
 					"    end else begin",
-					...planCase(rows, (v) => [`${q} <= ${v};`], "      "),
+					...planCase(rows, (v) => [{ lhs: q, op: "<=", rhs: v }], "      "),
 					"    end",
 					"  end",
 				],
@@ -608,7 +622,7 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 		const w = Math.max(...run.map((a) => a.lhs.length));
 		for (const a of run) {
 			const head = `  assign ${a.lhs.padEnd(w)} = `;
-			out.push(...above(a.c), ...assignLines(head, a.rhs));
+			out.push(...above(a.c), ...wrapRhs(head, a.rhs));
 		}
 		run = [];
 	};
@@ -623,29 +637,75 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 	return out;
 }
 
-/** Wrap long OR chains without changing grouping or adding control signals. */
-function assignLines(head: string, rhs: string): string[] {
+/** `<head><rhs><tail>` on one line under 100 columns. A longer one breaks at its
+ *  top-level `?:`, else at its top-level `|`, else `&`: only line breaks are added,
+ *  each continuation line leads with its operator, under the `=` when that fits. */
+function wrapRhs(head: string, rhs: string, tail = ";"): string[] {
+	const one = `${head}${rhs}${tail}`;
+	if (one.length < 100) return [one];
+	const ind = /^ */.exec(head)?.[0] ?? "";
+	// `en & (a | b | c)`: the factor stays on the first line.
 	const factor = /^\w+ & \(/.exec(rhs)?.[0];
-	const factored = factor !== undefined && rhs.endsWith(")");
-	const parts = topOrs(factored ? rhs.slice(factor.length, -1) : rhs);
-	const one = `${head}${rhs};`;
-	if (parts.length < 2 || one.length < 100) return [one];
-	if (factored)
-		return [
-			`${head}${factor}`,
-			`    ${parts[0]}`,
-			...parts.slice(1).map((p) => `    | ${p}`),
-			"  );",
-		];
-	return [
-		`${head}${parts[0]}`,
-		...parts
-			.slice(1)
-			.map(
-				(p, i) =>
-					`${" ".repeat(head.length - 2)}| ${p}${i === parts.length - 2 ? ";" : ""}`,
-			),
-	];
+	if (
+		tail === ";" &&
+		factor !== undefined &&
+		closesAtEnd(rhs, factor.length - 1)
+	) {
+		const terms = topSplit(rhs.slice(factor.length, -1), " | ");
+		if (terms.length >= 2)
+			return [
+				`${head}${factor}`,
+				`${ind}  ${terms[0]}`,
+				...terms.slice(1).map((t) => `${ind}  | ${t}`),
+				`${ind});`,
+			];
+	}
+	const parts = topParts(rhs);
+	if (parts.length < 2) return [one];
+	const rest = parts
+		.slice(1)
+		.map((p, i) => (i === parts.length - 2 ? `${p}${tail}` : p));
+	const under = " ".repeat(head.length - 2);
+	const pad = rest.every((r) => `${under}${r}`.length < 100)
+		? under
+		: `${ind}    `;
+	return [`${head}${parts[0]}`, ...rest.map((r) => `${pad}${r}`)];
+}
+
+/** The pieces `wrapRhs` breaks an expression into: every piece but the first leads
+ *  with its operator. Mixed operators are parenthesized (`svText`), so the top level
+ *  holds one kind. */
+function topParts(s: string): string[] {
+	const q = topIndex(s, " ? ", 0);
+	if (q >= 0) {
+		// The `:` of this `?`: a `?:` pair inside the true arm is skipped.
+		let open = 0;
+		let from = q + 3;
+		for (;;) {
+			const nq = topIndex(s, " ? ", from);
+			const nc = topIndex(s, " : ", from);
+			if (nc < 0) return [s];
+			if (nq >= 0 && nq < nc) {
+				open++;
+				from = nq + 3;
+			} else if (open > 0) {
+				open--;
+				from = nc + 3;
+			} else {
+				return [
+					s.slice(0, q),
+					`? ${s.slice(q + 3, nc)}`,
+					`: ${s.slice(nc + 3)}`,
+				];
+			}
+		}
+	}
+	for (const op of ["|", "&"]) {
+		const terms = topSplit(s, ` ${op} `);
+		if (terms.length >= 2)
+			return [terms[0] as string, ...terms.slice(1).map((t) => `${op} ${t}`)];
+	}
+	return [s];
 }
 
 /** Wrap long comma-separated signal declarations to stay within ~100 columns. */
@@ -669,51 +729,78 @@ function declLines(prefix: string, names: string[]): string[] {
 	return out;
 }
 
-/** Split `a | (b | c) | d` at the ORs outside parentheses and braces. */
-function topOrs(s: string): string[] {
-	const out: string[] = [];
+/** Index of the first `sep` at or after `from` outside parentheses, braces and brackets. */
+function topIndex(s: string, sep: string, from: number): number {
 	let depth = 0;
-	let start = 0;
 	for (let i = 0; i < s.length; i++) {
 		const ch = s[i];
-		if (ch === "(" || ch === "{") depth++;
-		else if (ch === ")" || ch === "}") depth--;
-		else if (depth === 0 && s.startsWith(" | ", i)) {
-			out.push(s.slice(start, i));
-			start = i + 3;
-		}
+		if (ch === "(" || ch === "{" || ch === "[") depth++;
+		else if (ch === ")" || ch === "}" || ch === "]") depth--;
+		else if (depth === 0 && i >= from && s.startsWith(sep, i)) return i;
+	}
+	return -1;
+}
+
+/** Split `a | (b | c) | d` at every `sep` outside parentheses, braces and brackets. */
+function topSplit(s: string, sep: string): string[] {
+	const out: string[] = [];
+	let start = 0;
+	for (;;) {
+		const i = topIndex(s, sep, start);
+		if (i < 0) break;
+		out.push(s.slice(start, i));
+		start = i + sep.length;
 	}
 	out.push(s.slice(start));
 	return out;
 }
 
-/** Build `a.border.<name> = ...;` factoring common targets / sources and wrapping at 100 cols. */
+/** True when the parenthesis opened at `open` closes on the last character. */
+function closesAtEnd(s: string, open: number): boolean {
+	let depth = 0;
+	for (let i = open; i < s.length; i++) {
+		if (s[i] === "(") depth++;
+		else if (s[i] === ")" && --depth === 0) return i === s.length - 1;
+	}
+	return false;
+}
+
+/** `a | b | c` packed into lines under 100 columns; continuation lines lead with `| `. */
+function packOrs(terms: string[], ind: string): string[] {
+	const out: string[] = [];
+	let line = "";
+	for (const t of terms) {
+		if (line === "") line = `${ind}${t}`;
+		else if (`${line} | ${t}`.length < 100) line = `${line} | ${t}`;
+		else {
+			out.push(line);
+			line = `${ind}| ${t}`;
+		}
+	}
+	out.push(line);
+	return out;
+}
+
+/** `a.border.<name> = ...;` over cur / nxt: one target state factored out when every
+ *  source reaches it, else one term per (from, to) pair; wrapped at 100 columns. */
 function borderAssign(b: BorderDef): string[] {
 	const head = `      a.border.${b.name} = `;
 	const isProduct = b.pairs.length === b.sources.length * b.targets.length;
 	if (isProduct && b.targets.length === 1) {
-		const tgt = `a.enter.${b.targets[0]?.member}`;
-		const srcs = b.sources.map((s) => `a.leave.${s.member}`);
+		const tgt = `(nxt == ${b.targets[0]?.member})`;
+		const srcs = b.sources.map((s) => `(cur == ${s.member})`);
 		const one = `${head}${tgt} & (${srcs.join(" | ")});`;
 		if (one.length < 100) return [one];
-		return [
-			`${head}${tgt} & (`,
-			`        ${srcs[0]}`,
-			...srcs.slice(1).map((s) => `        | ${s}`),
-			"      );",
-		];
+		return [`${head}${tgt} & (`, ...packOrs(srcs, "        "), "      );"];
 	}
 	const terms = b.pairs.map(
-		(p) => `(a.leave.${p.from.member} & a.enter.${p.to.member})`,
+		(p) => `((cur == ${p.from.member}) & (nxt == ${p.to.member}))`,
 	);
 	const one = `${head}${terms.join(" | ")};`;
 	if (one.length < 100) return [one];
-	return [
-		`${head}${terms[0]}`,
-		...terms
-			.slice(1)
-			.map((t, i) => `        | ${t}${i === terms.length - 2 ? ";" : ""}`),
-	];
+	const lines = packOrs(terms, "        ");
+	lines[lines.length - 1] += ";";
+	return [head.trimEnd(), ...lines];
 }
 
 /** The state enum type: `@Fsm({ stateType })`, default `<module>_state_e`. */
@@ -734,8 +821,8 @@ export interface PkgPart {
 function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	const n = f.name;
 	const st = stateType(f);
-	const flagsType = `${n}_state_flags_t`;
-	const decodeFn = `${n}_decode_state`;
+	const enterType = `${n}_enter_t`;
+	const leaveType = `${n}_leave_t`;
 	const moveType = `${n}_move_t`;
 	const borderType = `${n}_border_t`;
 	const actionType = `${n}_action_t`;
@@ -755,83 +842,125 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 					: s.member,
 	);
 
-	let hasConsumer = false;
-	for (const rows of f.plans.values()) if (rows.length > 0) hasConsumer = true;
-	const hasAction = hasConsumer || !!f.options.exportAction;
+	// enter / leave carry the states some consumer names; exportAction keeps them all.
+	const entered = new Set<State>();
+	const left = new Set<State>();
+	for (const rows of f.plans.values())
+		for (const r of rows)
+			for (const d of r.drives) {
+				if (d.k === "enter") entered.add(d.state);
+				else if (d.k === "leave") left.add(d.state);
+			}
+	if (f.options.exportAction)
+		for (const s of f.states) {
+			entered.add(s);
+			left.add(s);
+		}
+	const enters = f.states.filter((s) => entered.has(s));
+	const leaves = f.states.filter((s) => left.has(s));
+	const aFields: [string, string][] = [
+		...(enters.length > 0 ? [[enterType, "enter"] as [string, string]] : []),
+		...(leaves.length > 0 ? [[leaveType, "leave"] as [string, string]] : []),
+		...(f.moves.length > 0 ? [[moveType, "move"] as [string, string]] : []),
+		...(f.borders.length > 0
+			? [[borderType, "border"] as [string, string]]
+			: []),
+	];
+	const hasAction = aFields.length > 0;
 	const needMove = hasAction || !!f.options.exportState;
-	const hasMoves = f.moves.length > 0;
-	const hasBorders = f.borders.length > 0;
-	const actionBits = hasAction
-		? count * 2 + f.moves.length + f.borders.length
-		: 0;
+	const actionBits =
+		enters.length + leaves.length + f.moves.length + f.borders.length;
+	const pairs = f.moves.length > 0 || f.borders.length > 0;
+	const useCur = leaves.length > 0 || pairs;
+	const useNxt = enters.length > 0 || pairs;
 
 	const comb = nextState(f, needMove);
 	const types: string[] = [
 		`  typedef enum logic [${bits - 1}:0] {`,
 		...members.map((m, i) => `    ${m}${i + 1 < members.length ? "," : ""}`),
 		`  } ${st};`,
-		"",
-		"  typedef struct packed {",
-		...f.states.map((s) => `    logic ${s.member};`),
-		`  } ${flagsType};`,
-		"",
-		`  function automatic ${flagsType} ${decodeFn}(input ${st} value);`,
-		`    ${flagsType} flags;`,
-		"    flags = '0;",
-		"    case (value)",
-		...f.states.map((s) => `      ${s.member}: flags.${s.member} = 1'b1;`),
-		"      default: ;",
-		"    endcase",
-		"    return flags;",
-		"  endfunction",
 	];
-	const names: string[] = [
-		...f.states.map((s) => s.member),
-		st,
-		flagsType,
-		decodeFn,
-	];
+	const names: string[] = [...f.states.map((s) => s.member), st];
 	if (hasAction) {
-		if (hasMoves) {
+		const struct = (type: string, fields: string[]) => {
 			types.push(
 				"",
 				"  typedef struct packed {",
-				...f.moves.map((mv) => `    logic ${mv.name};`),
-				`  } ${moveType};`,
+				...fields.map((x) => `    logic ${x};`),
+				`  } ${type};`,
 			);
-			names.push(moveType);
-		}
-		if (hasBorders) {
-			types.push(
-				"",
-				"  typedef struct packed {",
-				...f.borders.map((b) => `    logic ${b.name};`),
-				`  } ${borderType};`,
+			names.push(type);
+		};
+		if (enters.length > 0)
+			struct(
+				enterType,
+				enters.map((s) => s.member),
 			);
-			names.push(borderType);
-		}
-		const aFields: [string, string][] = [
-			[flagsType, "enter"],
-			[flagsType, "leave"],
-			...(hasMoves ? [[moveType, "move"] as [string, string]] : []),
-			...(hasBorders ? [[borderType, "border"] as [string, string]] : []),
-		];
+		if (leaves.length > 0)
+			struct(
+				leaveType,
+				leaves.map((s) => s.member),
+			);
+		if (f.moves.length > 0)
+			struct(
+				moveType,
+				f.moves.map((mv) => mv.name),
+			);
+		if (f.borders.length > 0)
+			struct(
+				borderType,
+				f.borders.map((b) => b.name),
+			);
 		const fw = Math.max(...aFields.map(([t]) => t.length));
+		const args = [
+			...(useCur ? [`input ${st} cur`] : []),
+			...(useNxt ? [`input ${st} nxt`] : []),
+			"input logic move",
+		];
+		const head = `  function automatic ${actionType} ${buildFn}(`;
+		// Each group of flags is aligned on its own; a flag that would pass 100
+		// columns breaks after its `=` and stays out of the alignment.
+		const group = (rows: [string, string][]) => {
+			const fit = new Set(
+				rows
+					.filter(([l, r]) => `      ${l} = ${r};`.length < 100)
+					.map(([l]) => l),
+			);
+			const w = Math.max(0, ...[...fit].map((l) => l.length));
+			return rows.flatMap(([l, r]) => {
+				const one = `      ${l.padEnd(w)} = ${r};`;
+				return fit.has(l) && one.length < 100
+					? [one]
+					: [`      ${l} =`, `        ${r};`];
+			});
+		};
 		types.push(
 			"",
 			"  typedef struct packed {",
 			...aFields.map(([t, k]) => `    ${t.padEnd(fw)} ${k};`),
 			`  } ${actionType};`,
 			"",
-			`  function automatic ${actionType} ${buildFn}(input ${st} cur, input ${st} nxt, input logic move);`,
+			...(`${head}${args.join(", ")});`.length < 100
+				? [`${head}${args.join(", ")});`]
+				: [
+						head,
+						...args.map((a, i) => `    ${a}${i + 1 < args.length ? "," : ""}`),
+						"  );",
+					]),
 			`    ${actionType} a;`,
 			"    a = '0;",
 			"    if (move) begin",
-			`      a.enter = ${decodeFn}(nxt);`,
-			`      a.leave = ${decodeFn}(cur);`,
-			...f.moves.map(
-				(mv) =>
-					`      a.move.${mv.name} = a.leave.${mv.from.member} & a.enter.${mv.to.member};`,
+			...group(
+				enters.map((s) => [`a.enter.${s.member}`, `(nxt == ${s.member})`]),
+			),
+			...group(
+				leaves.map((s) => [`a.leave.${s.member}`, `(cur == ${s.member})`]),
+			),
+			...group(
+				f.moves.map((mv) => [
+					`a.move.${mv.name}`,
+					`(cur == ${mv.from.member}) & (nxt == ${mv.to.member})`,
+				]),
 			),
 			...f.borders.flatMap((b) => borderAssign(b)),
 			"    end",
@@ -883,13 +1012,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	const tw = Math.max(...decls.map(([t]) => t.length));
 	for (const [t, list] of decls)
 		out.push(...declLines(`  ${t.padEnd(tw)} `, list));
-	if (hasAction) {
-		if (!f.options.exportAction)
-			out.push("  /* verilator lint_off UNUSEDSIGNAL */");
-		out.push(`  ${actionType} action;`);
-		if (!f.options.exportAction)
-			out.push("  /* verilator lint_on UNUSEDSIGNAL */");
-	}
+	if (hasAction) out.push(`  ${actionType} action;`);
 	out.push("");
 	// A const whose value is a ?: chain of two or more conditions (the else arm is
 	// another ?:) is one if / else if per condition.
@@ -908,7 +1031,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	if (plainWires.length > 0) {
 		const w = Math.max(...plainWires.map((x) => x.name.length));
 		for (const x of plainWires)
-			out.push(`  assign ${x.name.padEnd(w)} = ${svText(x.sv)};`);
+			out.push(...wrapRhs(`  assign ${x.name.padEnd(w)} = `, svText(x.sv)));
 		out.push("");
 	}
 	// A Select const is one case on its selector (§2.1).
@@ -957,13 +1080,22 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		out.push(
 			"  // escape gates: a waiting vld / rdy is withdrawn while its gate holds",
 		);
-		for (const [e, x] of esc) out.push(`  assign ${x.padEnd(w)} = ${e};`);
+		for (const [e, x] of esc)
+			out.push(...wrapRhs(`  assign ${x.padEnd(w)} = `, e));
 		out.push("");
 	}
 	out.push(...comb, "");
 	if (hasAction) {
+		const args = [
+			...(useCur ? ["state_val"] : []),
+			...(useNxt ? ["state_next"] : []),
+			"state_move",
+		];
+		const call = `${pkg}::${buildFn}(${args.join(", ")});`;
 		out.push(
-			`  assign action = ${pkg}::${buildFn}(state_val, state_next, state_move);`,
+			...(`  assign action = ${call}`.length < 100
+				? [`  assign action = ${call}`]
+				: ["  assign action =", `    ${call}`]),
 			"",
 		);
 	}

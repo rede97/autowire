@@ -123,10 +123,16 @@ export declare function SvFunction(sig: {
 	args: Record<string, number>;
 	ret: number;
 }): unknown;
-/** `Escape(c)` / `Escape(c, "name")`: the name labels the escape gate wire `esc_<name>` and the region
- *  border `action.border.<name>` (§3.7). */
-export declare function Escape(cond: Signal, name?: string): void;
-export declare function Raise(): Error;
+/** `[r =] await Escape(c, task)`: while `c` holds, every state of `task` leaves to the
+ *  statement after the call, before its own condition; `if (c) { ... }` there is the
+ *  handler. `task` is a wait / push / pop, a sub-FSM call or another Escape, written
+ *  without await. `c` is one named 1-bit signal or its negation and names the border
+ *  `action.border.<c>` and the gate wire `esc_<c>`; name a compound condition first:
+ *  `const abort = a | b;` (§3.7). */
+export declare function Escape<T>(
+	cond: Signal,
+	task: Promise<T> | T,
+): Promise<T>;
 /** `@SvEnum({ pkg: "my_pkg" }) class Op { static IDLE = 0; static GO = 1; }`: the
  *  members become `my_pkg::OP_IDLE` ... of `typedef enum ... op_e` (§2.8). */
 export declare function SvEnum(options: {

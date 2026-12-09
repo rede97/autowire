@@ -5,7 +5,8 @@ import type { Src } from "./source.ts";
 
 /** SV expression tree. Printing adds parentheses (see svText). */
 export type Sv =
-	| { k: "atom"; text: string }
+	/** `value`: set when the text is a constant (a sized literal, an enum member). */
+	| { k: "atom"; text: string; value?: bigint }
 	| { k: "un"; op: "!" | "~"; arg: Sv }
 	| { k: "bin"; op: string; l: Sv; r: Sv }
 	| { k: "tern"; c: Sv; a: Sv; b: Sv }
@@ -283,18 +284,20 @@ export interface State {
 	hs?: HsSite;
 	/** pop state with `r =`: the value its leaving segment may read. */
 	produces?: LetSource;
-	/** `Escape(c)` of the enclosing try blocks, outermost first, then in writing order (§3.7). */
+	/** The enclosing `Escape(c, task)` calls, outermost first (§3.7). */
 	escapes: EscapeExit[];
 }
 
-/** One `Escape(c)` that covers a state: while c holds, the state leaves into the catch (§3.7). */
+/** One `Escape(c, task)` that covers a state: while c holds, the state leaves to the
+ *  statement after the call (§3.7). One object per call, per inlined copy. */
 export interface EscapeExit {
 	cond: Sv;
-	/** First segment of the catch block. */
+	/** The statement after the Escape call. */
 	to: CNode;
 	node: Node;
-	/** `Escape(c, "name")`: names the escape gate wire `esc_<name>` (§3.7). */
-	name?: string;
+	/** The condition signal's name, `not_<signal>` when negated: names the border
+	 *  `action.border.<name>` and the gate wire `esc_<name>` (§3.7). */
+	name: string;
 }
 
 /** Control-flow graph built from the method body. */
@@ -352,8 +355,8 @@ export interface MoveEdge {
 	to: State;
 }
 
-/** One region-level escape exit (`action.border.<name>`), aggregating all source states
- *  that leave an Escape region through the same escape handler. */
+/** One region-level escape exit (`action.border.<name>`): the source states that leave
+ *  an Escape region through one escape, or through any escape into one state. */
 export interface BorderDef {
 	name: string;
 	/** Source states leaving through this escape exit. */
@@ -407,7 +410,7 @@ export interface FsmOptions {
 
 /** How a state leaves: its escapes first (higher priority), then its own condition. */
 export interface Exit {
-	escapes: { cond: Sv; tree: Tree; name?: string; node: Node }[];
+	escapes: { cond: Sv; tree: Tree; exit: EscapeExit }[];
 	/** null for a trap state. */
 	tree: Tree | null;
 }
