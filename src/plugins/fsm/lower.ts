@@ -1,19 +1,28 @@
-// Expand each state's exit paths into a decision tree (§3.2, §3.6) and pick
-// the control signal that drives every action (enter_T / leave_S / A_to_B / keep_S).
+// Expand each state's exit paths into a decision tree (§3.2, §3.6), tint each
+// writable target under each distinct (from -> to) transition, and cover each
+// target's rows with normalized action.{enter, leave, move, border} references.
 
 import type { Node } from "@babel/types";
 import { type Body, unread } from "./cfg.ts";
+import { svText } from "./expr.ts";
 import type {
 	Action,
+	BorderDef,
 	CNode,
+	DffReg,
+	DriveRef,
 	Edge,
 	Exit,
 	Fsm,
 	FsmMethod,
 	LetSource,
+	MoveEdge,
+	OutputPort,
 	Port,
-	Signal,
 	State,
+	Sv,
+	TargetRow,
+	TintTree,
 	Tree,
 } from "./model.ts";
 import type { Src } from "./source.ts";
@@ -91,7 +100,109 @@ function expand(
 	return t;
 }
 
-const subset = (a: Set<Edge>, b: Set<Edge>) => [...a].every((e) => b.has(e));
+type TintResult = TintTree | { k: "unreachable" };
+
+function tintKey(t: TintTree): string {
+	if (t.k === "none") return "N";
+	if (t.k === "write") return `W(${svText(t.value)})`;
+	return `I(${svText(t.cond)}?${tintKey(t.yes)}:${tintKey(t.no)})`;
+}
+
+/** Recognize `sig == CONST` where CONST is a sized literal or `pkg::ENUM_MEMBER`. */
+function isConstAtom(e: Sv): boolean {
+	if (e.k !== "atom") return false;
+	return /^\d+'[bdho][0-9a-fA-F_]+$/.test(e.text) || e.text.includes("::");
+}
+
+function eqConst(e: Sv): { lhs: string; val: string } | null {
+	if (e.k !== "bin" || e.op !== "==") return null;
+	if (isConstAtom(e.r) && !isConstAtom(e.l))
+		return { lhs: svText(e.l), val: svText(e.r) };
+	if (isConstAtom(e.l) && !isConstAtom(e.r))
+		return { lhs: svText(e.r), val: svText(e.l) };
+	return null;
+}
+
+/** True when every non-`none` path in `t` is guarded by `lhs == V` with `V != val`.
+ *  Then `if (lhs == val) none else t` is 4-state identical to `t`. */
+function guardedByOtherConst(t: TintTree, lhs: string, val: string): boolean {
+	if (t.k === "none") return true;
+	if (t.k === "write") return false;
+	const eq = eqConst(t.cond);
+	if (eq && eq.lhs === lhs && eq.val !== val) {
+		return guardedByOtherConst(t.no, lhs, val);
+	}
+	return (
+		guardedByOtherConst(t.yes, lhs, val) && guardedByOtherConst(t.no, lhs, val)
+	);
+}
+
+/** Simplify a TintTree while preserving exact 4-state X/Z if/else semantics. */
+function simplifyTint(t: TintTree): TintTree {
+	if (t.k !== "if") return t;
+	const yes = simplifyTint(t.yes);
+	const no = simplifyTint(t.no);
+	if (tintKey(yes) === tintKey(no)) return yes;
+	if (yes.k === "none") {
+		const eq = eqConst(t.cond);
+		if (eq && guardedByOtherConst(no, eq.lhs, eq.val)) return no;
+	}
+	return { k: "if", cond: t.cond, yes, no };
+}
+
+/** Project one state's decision tree onto (tgt, to): branches that cannot reach `to`
+ *  are pruned as unreachable, so outer await conditions disappear automatically. */
+function tintTree(
+	t: Tree,
+	tgt: OutputPort | DffReg,
+	to: State,
+	keepZero: boolean,
+): TintResult {
+	if (t.k === "leaf") {
+		if (t.edge.to !== to) return { k: "unreachable" };
+		const a = t.edge.acts.find((x) => target(x) === tgt);
+		if (!a) return { k: "none" };
+		if (!keepZero && a.value.value === 0n) return { k: "none" };
+		return { k: "write", value: a.value.sv, text: a.text };
+	}
+	const y = tintTree(t.yes, tgt, to, keepZero);
+	const n = tintTree(t.no, tgt, to, keepZero);
+	if (y.k === "unreachable") return n;
+	if (n.k === "unreachable") return y;
+	if (tintKey(y) === tintKey(n)) return y;
+	return simplifyTint({ k: "if", cond: t.cond, yes: y, no: n });
+}
+
+/** Project a state's full exit (escapes in priority order, then normal exit) onto (tgt, to). */
+function tintExit(
+	exit: Exit,
+	tgt: OutputPort | DffReg,
+	to: State,
+	keepZero: boolean,
+): TintResult {
+	let res: TintResult = exit.tree
+		? tintTree(exit.tree, tgt, to, keepZero)
+		: { k: "unreachable" };
+	// Escape conditions have higher priority than the normal exit; wrap from innermost out.
+	for (let i = exit.escapes.length - 1; i >= 0; i--) {
+		const e = exit.escapes[i] as Exit["escapes"][number];
+		const ey = tintTree(e.tree, tgt, to, keepZero);
+		if (ey.k === "unreachable") continue;
+		if (res.k === "unreachable") {
+			res = ey;
+			continue;
+		}
+		if (tintKey(ey) === tintKey(res)) continue;
+		res = simplifyTint({ k: "if", cond: e.cond, yes: ey, no: res });
+	}
+	return res;
+}
+
+const subset = (a: Set<string>, b: Set<string>) =>
+	[...a].every((x) => b.has(x));
+const pairKey = (from: State, to: State) => `${from.index}:${to.index}`;
+const moveName = (from: State, to: State) =>
+	from === to ? `keep_${from.name}` : `${from.name}_to_${to.name}`;
 
 export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 	const { states, actions } = body;
@@ -128,6 +239,8 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 		// An escape leaves without the handshake: no let value of S is live (§3.7).
 		const escapes = s.escapes.map((e) => ({
 			cond: e.cond,
+			name: e.name,
+			node: e.node,
 			tree: expand(
 				src,
 				m.node,
@@ -165,85 +278,218 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 		if (!reached.has(s))
 			src.fail(s.node, `state ${s.label || s.name} is unreachable`);
 
-	const into = new Map<State, Set<Edge>>(states.map((s) => [s, new Set()]));
-	const out = new Map<State, Set<Edge>>(states.map((s) => [s, new Set()]));
+	// Every authored action must execute on at least one reachable edge.
+	const executed = new Set<Action>();
+	for (const e of edges) for (const a of e.acts) executed.add(a);
+	for (const a of actions)
+		if (!executed.has(a)) src.fail(a.node, "this action never runs");
+
+	// Distinct (from, to) transition pairs present in the CFG.
+	const allPairs = new Map<string, { from: State; to: State }>();
+	const intoPairs = new Map<State, Set<string>>(
+		states.map((s) => [s, new Set()]),
+	);
+	const outPairs = new Map<State, Set<string>>(
+		states.map((s) => [s, new Set()]),
+	);
 	for (const e of edges) {
-		into.get(e.to)?.add(e);
-		out.get(e.from)?.add(e);
+		const k = pairKey(e.from, e.to);
+		if (!allPairs.has(k)) allPairs.set(k, { from: e.from, to: e.to });
+		intoPairs.get(e.to)?.add(k);
+		outPairs.get(e.from)?.add(k);
 	}
-	const signals = new Map<string, Signal>();
-	const sig = (name: string, kind: Signal["kind"], set: Set<Edge>) => {
-		let s = signals.get(name);
-		if (!s) {
-			s = { name, kind, edges: set };
-			signals.set(name, s);
+
+	// Build region-level escape border candidates from Escape AST nodes.
+	// Each candidate covers >= 2 source states leaving an Escape region to the same
+	// target state (or all targets of that Escape).
+	interface BorderCand {
+		key: string;
+		baseName: string;
+		pairs: Set<string>;
+	}
+	const escByNode = new Map<
+		Node,
+		{ name?: string; cond: Sv; byTo: Map<State, Set<string>>; all: Set<string> }
+	>();
+	const collectLeaves = (t: Tree, out: Set<State>) => {
+		if (t.k === "leaf") out.add(t.edge.to);
+		else {
+			collectLeaves(t.yes, out);
+			collectLeaves(t.no, out);
 		}
-		return s;
 	};
-	const drive = new Map<Action, Signal[]>();
-	for (const a of actions) {
-		const on = new Set(edges.filter((e) => e.acts.includes(a)));
-		if (on.size === 0) src.fail(a.node, "this action never runs");
-		const exact = (m: Map<State, Set<Edge>>) =>
-			states.find((s) => {
-				const set = m.get(s) as Set<Edge>;
-				return set.size === on.size && subset(set, on);
+	for (const s of states) {
+		const exit = exits.get(s);
+		if (!exit) continue;
+		for (const e of exit.escapes) {
+			let rec = escByNode.get(e.node);
+			if (!rec) {
+				rec = { name: e.name, cond: e.cond, byTo: new Map(), all: new Set() };
+				escByNode.set(e.node, rec);
+			}
+			const tos = new Set<State>();
+			collectLeaves(e.tree, tos);
+			for (const to of tos) {
+				const pk = pairKey(s, to);
+				rec.all.add(pk);
+				let set = rec.byTo.get(to);
+				if (!set) {
+					set = new Set();
+					rec.byTo.set(to, set);
+				}
+				set.add(pk);
+			}
+		}
+	}
+	const borderCands: BorderCand[] = [];
+	let anonEsc = 0;
+	for (const rec of escByNode.values()) {
+		const condText = svText(rec.cond);
+		const base = rec.name
+			? rec.name
+			: /^\w+$/.test(condText)
+				? condText
+				: `esc_${anonEsc++}`;
+		if (rec.all.size >= 2) {
+			borderCands.push({
+				key: `all:${[...rec.all].sort().join(",")}`,
+				baseName: base,
+				pairs: rec.all,
 			});
-		const t = exact(into);
-		const l = t ? undefined : exact(out);
-		if (t) {
-			drive.set(a, [sig(`enter_${t.name}`, "enter", into.get(t) as Set<Edge>)]);
-			continue;
 		}
-		if (l) {
-			drive.set(a, [sig(`leave_${l.name}`, "leave", out.get(l) as Set<Edge>)]);
-			continue;
+		if (rec.byTo.size > 1) {
+			for (const [to, set] of rec.byTo) {
+				if (set.size >= 2) {
+					borderCands.push({
+						key: `to:${to.index}:${[...set].sort().join(",")}`,
+						baseName: `${base}_to_${to.name}`,
+						pairs: set,
+					});
+				}
+			}
 		}
-		// Greedy cover: whole enter_T, then whole leave_S, then per-edge signals
-		// (A_to_B; keep_S for the self-loop S -> S; _<k> when parallel edges differ).
-		const rest = new Set(on);
-		const chosen: Signal[] = [];
-		const take = (s: Signal) => {
-			chosen.push(s);
-			for (const e of s.edges) rest.delete(e);
-		};
-		for (const s of states) {
-			const set = into.get(s) as Set<Edge>;
-			if (set.size > 0 && subset(set, rest))
-				take(sig(`enter_${s.name}`, "enter", set));
-		}
-		for (const s of states) {
-			const set = out.get(s) as Set<Edge>;
-			if (set.size > 0 && subset(set, rest))
-				take(sig(`leave_${s.name}`, "leave", set));
-		}
-		for (const e of [...rest]) {
-			if (!rest.has(e)) continue;
-			const pair = edges.filter((x) => x.from === e.from && x.to === e.to);
-			const base =
-				e.from === e.to
-					? `keep_${e.from.name}`
-					: `${e.from.name}_to_${e.to.name}`;
-			if (pair.every((x) => rest.has(x)))
-				take(sig(base, "edge", new Set(pair)));
-			else take(sig(`${base}_${pair.indexOf(e)}`, "edge", new Set([e])));
-		}
-		drive.set(a, chosen);
 	}
-	// exportState (state_set_o = |action) and exportAction (action_o) need a member for
-	// every move: enter_<T> for each state with an incoming edge, used or not (§6.5).
-	if (m.options.exportState || m.options.exportAction)
-		for (const s of states) {
-			const set = into.get(s) as Set<Edge>;
-			if (set.size > 0) sig(`enter_${s.name}`, "enter", set);
+	// Larger region covers first.
+	borderCands.sort((a, b) => b.pairs.size - a.pairs.size);
+
+	const borderMap = new Map<string, BorderDef>();
+	const takenBorderNames = new Set<string>();
+	const getBorder = (cand: BorderCand): BorderDef => {
+		let b = borderMap.get(cand.key);
+		if (!b) {
+			let name = cand.baseName;
+			for (let i = 1; takenBorderNames.has(name); i++)
+				name = `${cand.baseName}_${i}`;
+			takenBorderNames.add(name);
+			const pairs = [...cand.pairs]
+				.map((pk) => allPairs.get(pk) as { from: State; to: State })
+				.sort((x, y) => x.from.index - y.from.index || x.to.index - y.to.index);
+			const sources = [...new Set(pairs.map((p) => p.from))].sort(
+				(x, y) => x.index - y.index,
+			);
+			const targets = [...new Set(pairs.map((p) => p.to))].sort(
+				(x, y) => x.index - y.index,
+			);
+			b = { name, sources, targets, pairs };
+			borderMap.set(cand.key, b);
 		}
+		return b;
+	};
+
+	const plans = new Map<OutputPort | DffReg, TargetRow[]>();
+	const moveMap = new Map<string, MoveEdge>();
+	const getMove = (from: State, to: State): MoveEdge => {
+		const name = moveName(from, to);
+		let mv = moveMap.get(name);
+		if (!mv) {
+			mv = { name, from, to };
+			moveMap.set(name, mv);
+		}
+		return mv;
+	};
+
+	const targets: (OutputPort | DffReg)[] = [];
+	for (const p of [...m.ports, ...body.privateDffs]) {
+		if (p.k === "output" && !p.byInst) targets.push(p);
+		else if (p.k === "dff") targets.push(p);
+	}
+
+	for (const tgt of targets) {
+		const keepZero = tgt.k === "dff";
+		const byTint = new Map<string, { tint: TintTree; pairs: Set<string> }>();
+		for (const s of states) {
+			const exit = exits.get(s);
+			if (!exit) continue;
+			for (const pk of outPairs.get(s) ?? []) {
+				const { to } = allPairs.get(pk) as { from: State; to: State };
+				const res = tintExit(exit, tgt, to, keepZero);
+				if (res.k === "unreachable" || res.k === "none") continue;
+				const tk = tintKey(res);
+				let grp = byTint.get(tk);
+				if (!grp) {
+					grp = { tint: res, pairs: new Set() };
+					byTint.set(tk, grp);
+				}
+				grp.pairs.add(pk);
+			}
+		}
+
+		const rows: TargetRow[] = [];
+		for (const { tint, pairs } of byTint.values()) {
+			const rest = new Set(pairs);
+			const drives: DriveRef[] = [];
+			// Exact single enter or leave first.
+			const exactEnter = states.find((s) => {
+				const set = intoPairs.get(s) as Set<string>;
+				return set.size === rest.size && subset(set, rest);
+			});
+			if (exactEnter) {
+				drives.push({ k: "enter", state: exactEnter });
+				rest.clear();
+			} else {
+				const exactLeave = states.find((s) => {
+					const set = outPairs.get(s) as Set<string>;
+					return set.size === rest.size && subset(set, rest);
+				});
+				if (exactLeave) {
+					drives.push({ k: "leave", state: exactLeave });
+					rest.clear();
+				}
+			}
+			// Greedy cover: whole enter.<S>, whole leave.<S>, region border.<name>, then single move.<A>_to_<B>.
+			if (rest.size > 0) {
+				for (const s of states) {
+					const set = intoPairs.get(s) as Set<string>;
+					if (set.size > 0 && subset(set, rest)) {
+						drives.push({ k: "enter", state: s });
+						for (const pk of set) rest.delete(pk);
+					}
+				}
+				for (const s of states) {
+					const set = outPairs.get(s) as Set<string>;
+					if (set.size > 0 && subset(set, rest)) {
+						drives.push({ k: "leave", state: s });
+						for (const pk of set) rest.delete(pk);
+					}
+				}
+				for (const cand of borderCands) {
+					if (cand.pairs.size >= 2 && subset(cand.pairs, rest)) {
+						drives.push({ k: "border", border: getBorder(cand) });
+						for (const pk of cand.pairs) rest.delete(pk);
+					}
+				}
+				for (const pk of [...rest]) {
+					const { from, to } = allPairs.get(pk) as { from: State; to: State };
+					drives.push({ k: "move", move: getMove(from, to) });
+				}
+			}
+			rows.push({ drives, tint });
+		}
+		plans.set(tgt, rows);
+	}
+
+	const borders: BorderDef[] = [...borderMap.values()];
 	checkValues(src, m, states);
-	const onEdge = new Map<Edge, Signal[]>(edges.map((e) => [e, []]));
-	const leave = new Map<State, Signal>();
-	for (const s of signals.values()) {
-		if (s.kind === "leave") for (const e of s.edges) leave.set(e.from, s);
-		else for (const e of s.edges) onEdge.get(e)?.push(s);
-	}
 	checkUse(src, m.ports, body);
 	return {
 		name: m.name,
@@ -257,9 +503,9 @@ export function lower(src: Src, m: FsmMethod, body: Body): Fsm {
 		states,
 		entry,
 		exits,
-		drive,
-		onEdge,
-		leave,
+		plans,
+		moves: [...moveMap.values()],
+		borders,
 	};
 }
 

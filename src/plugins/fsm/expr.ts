@@ -53,6 +53,8 @@ function selTern(e: Sv & { k: "sel" }): Sv {
 /** Associative chains of one operator print flat; any other nesting is parenthesized. */
 export function svText(e: Sv): string {
 	if (e.k === "sel") return svText(selTern(e));
+	if (e.k === "prio")
+		throw new Error("Select(1, ...) must be bound to a combinational wire");
 	const nested = (c: Sv) => c.k === "tern" || c.k === "sel";
 	const wrap = (c: Sv) =>
 		c.k === "bin" || nested(c) ? `(${svText(c)})` : svText(c);
@@ -86,6 +88,8 @@ export interface ExprCx {
 	enumType(name: string): EnumType | undefined;
 	/** One wire per distinct call: `fn_<fn>_<n> = pkg::fn(args)`. */
 	userCall(pkg: SvPkg, fn: string, args: Sig[], node: Node): Sig;
+	/** Bind an inline priority `Select(1, ...)` to a combinational wire. */
+	priority(sig: Sig, node: Node): Sig;
 	/** `let r` (or `r.<field>` of a record message): the popped data or inlined
 	 *  result, valid in its producer's segment. */
 	useLet(b: LetBinding, field: string | undefined, node: Node): Sig;
@@ -131,9 +135,9 @@ export const AWAIT_IS_STATE =
 export function evalSig(
 	cx: ExprCx,
 	node: Expression,
-	o: { width?: number; enum?: EnumType } = {},
+	o: { width?: number; enum?: EnumType; keepPrio?: boolean } = {},
 ): Sig {
-	const v = evalVal(cx, node, o.width);
+	const v = evalVal(cx, node, o.width, o.keepPrio);
 	if (!isLit(v)) {
 		if (o.enum && v.enum !== o.enum)
 			cx.src.fail(
@@ -171,7 +175,12 @@ const CMP_OPS: Record<string, string> = {
 };
 
 /** `hint`: the width the context expects; sizes a ?: whose arms are both bare numbers. */
-function evalVal(cx: ExprCx, node: Expression, hint?: number): Val {
+function evalVal(
+	cx: ExprCx,
+	node: Expression,
+	hint?: number,
+	keepPrio = false,
+): Val {
 	const src: Src = cx.src;
 	switch (node.type) {
 		case "NumericLiteral":
@@ -241,8 +250,10 @@ function evalVal(cx: ExprCx, node: Expression, hint?: number): Val {
 		}
 		case "AwaitExpression":
 			return src.fail(node, AWAIT_IS_STATE);
-		case "CallExpression":
-			return call(cx, node, hint);
+		case "CallExpression": {
+			const sig = call(cx, node, hint);
+			return sig.sv.k === "prio" && !keepPrio ? cx.priority(sig, node) : sig;
+		}
 		case "UnaryExpression": {
 			if (node.operator !== "!" && node.operator !== "~")
 				src.fail(node, `operator ${node.operator} is not supported (§2.1)`);
@@ -487,8 +498,63 @@ function select(
 			"Select(sel, { KEY: value, ... }, default) takes a selector, an object literal and a default",
 		);
 	const sel = evalVal(cx, s as Expression);
+	const isPrio =
+		(isLit(sel) && sel.lit === 1n) ||
+		(!isLit(sel) && sel.width === 1 && sel.value === 1n);
+	if (isPrio) {
+		const keys = new Set<string>();
+		const arms: { c: Sv; node: Expression }[] = [];
+		for (const p of m.properties) {
+			if (
+				p.type !== "ObjectProperty" ||
+				p.computed ||
+				p.key.type !== "Identifier"
+			)
+				return src.fail(
+					p,
+					"a Select(1, ...) arm is condition_name: value; name a compound condition with const first",
+				);
+			const key = p.key.name;
+			if (keys.has(key)) src.fail(p.key, `Select key ${key} appears twice`);
+			keys.add(key);
+			const cond = evalVal(cx, p.key);
+			if (isLit(cond) || cond.width !== 1)
+				return src.fail(
+					p.key,
+					"a Select(1, ...) condition is a 1-bit signal (width mismatch or bare number)",
+				);
+			if (cond.enum)
+				src.fail(
+					p.key,
+					"a Select(1, ...) condition is a 1-bit signal, not an enum",
+				);
+			arms.push({ c: cond.sv, node: p.value as Expression });
+		}
+		if (arms.length === 0)
+			src.fail(m, "Select needs at least one condition: value arm");
+		const {
+			sigs,
+			width,
+			enum: enumType,
+		} = selectionValues(
+			cx,
+			node,
+			arms.map((a) => a.node),
+			d as Expression,
+			hint,
+		);
+		return {
+			sv: {
+				k: "prio",
+				arms: arms.map((a, i) => ({ c: a.c, v: (sigs[i] as Sig).sv })),
+				dflt: (sigs[sigs.length - 1] as Sig).sv,
+			},
+			width,
+			enum: enumType,
+		};
+	}
 	if (isLit(sel))
-		return src.fail(s, "the Select selector is a signal, not a number");
+		return src.fail(s, "the Select selector is a signal or 1, not a number");
 	const keys = new Set<string>();
 	const arms: { key: Sv; node: Expression }[] = [];
 	for (const p of m.properties) {
@@ -521,10 +587,38 @@ function select(
 	}
 	if (arms.length === 0)
 		src.fail(m, "Select needs at least one KEY: value arm");
-	const vals = [...arms.map((a) => a.node), d as Expression].map((n) => ({
-		n,
-		v: evalVal(cx, n, hint),
-	}));
+	const {
+		sigs,
+		width,
+		enum: enumType,
+	} = selectionValues(
+		cx,
+		node,
+		arms.map((a) => a.node),
+		d as Expression,
+		hint,
+	);
+	return {
+		sv: {
+			k: "sel",
+			sel: sel.sv,
+			arms: arms.map((a, i) => ({ key: a.key, v: (sigs[i] as Sig).sv })),
+			dflt: (sigs[sigs.length - 1] as Sig).sv,
+		},
+		width,
+		enum: enumType,
+	};
+}
+
+function selectionValues(
+	cx: ExprCx,
+	node: Node,
+	arms: Expression[],
+	dflt: Expression,
+	hint: number | undefined,
+): { sigs: Sig[]; width: number; enum?: EnumType } {
+	const src = cx.src;
+	const vals = [...arms, dflt].map((n) => ({ n, v: evalVal(cx, n, hint) }));
 	const typed = vals.find((x) => !isLit(x.v))?.v as Sig | undefined;
 	if (!typed && hint === undefined)
 		src.fail(
@@ -543,16 +637,7 @@ function select(
 			);
 		return x;
 	});
-	return {
-		sv: {
-			k: "sel",
-			sel: sel.sv,
-			arms: arms.map((a, i) => ({ key: a.key, v: (sigs[i] as Sig).sv })),
-			dflt: (sigs[sigs.length - 1] as Sig).sv,
-		},
-		width,
-		enum: typed?.enum,
-	};
+	return { sigs, width, enum: typed?.enum };
 }
 
 type MethodCall = Expression & {

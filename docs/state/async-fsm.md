@@ -36,7 +36,7 @@
 | channel | vld / rdy / data 三根线组成的消息通道，一端 `push`、另一端 `pop`，双方握手交接一个消息（§6.2） |
 | 状态 S | 一个 `await` 等待点。状态机停在 S，直到该 `await` 的条件成立 |
 | `state_is_S` | 当前状态是 S。只用于判断条件和 channel 握手，不驱动动作 |
-| `enter_S` | 进入 S 的那一拍的脉冲（组合逻辑）。所有动作挂在它上面 |
+| `action.enter.S` | 进入 S 的那一拍的脉冲（组合逻辑），规范化 `action` 结构体的成员；同一结构体里还有 `action.leave.S`、`action.move.<A>_to_<B>` 和 `action.border.<名字>`（§3.6）。所有动作挂在这些信号上 |
 | 段 | 两个相邻 `await` 之间的代码。段内代码全部在一拍内执行 |
 | 状态标签 | `await` 语句前的 ES 标签 `Name:`，给该状态命名 |
 | 状态机组 | 带 `@FsmGroup` 的 class，生成一个 `.sv` 文件（§2.2） |
@@ -83,7 +83,7 @@ output               = g(state_val, action, input, dff)          assign / always
 ```
 
 - **一个状态寄存器**：拍平展开的子状态机、接口方法的状态都并进调用方的同一个 enum（§5.1），只有一个 `state_val`，位宽 ⌈log2(总状态数)⌉（§6.5）。子状态机不另占一组位，不是手写状态机常见的「主状态位 + 子状态位」。代价是每个调用点复制一份被调用方的状态，状态数线性增长、位宽只按对数增长；被调用方的私有 `Dff` 每个调用点各一份，互斥调用点之间的寄存器复用是 P3（§10）。
-- **`action` 是边**：`action`（packed struct `<模块名>_action_t`）只由 `comb_state` 里的分支写出，每个成员在对应的 move 那一拍为 1（`enter_T` / `leave_S` / `A_to_B` / `keep_S`，§3.6）。段里的动作都挂在边上：`Dff` 写入用 `set = action 的或`，脉冲输出与 `action` 相与。
+- **`action` 是边**：`comb_state` 只写出 `{state_move, state_next}`；`action`（packed struct `<模块名>_action_t`）由 package 里的 `<模块名>_build_action(state_val, state_next, state_move)` 从这三个量构造，每个成员在对应的 move 那一拍为 1（`action.enter.<T>` / `action.leave.<S>` / `action.move.<A>_to_<B>` / `action.move.keep_<S>` / `action.border.<名字>`，§3.6）。段里的动作都挂在边上：`Dff` 写入用 `set = action 成员的或`，脉冲输出与 `action` 成员相与。
 - **`state_val` 只做常量比较**：只出现在 `case` 和 `state_val == 常量` 里，不做位选、不做算术，综合器可以重编码（§6.5）。
 - **输出按依赖分类**：
 
@@ -93,7 +93,7 @@ output               = g(state_val, action, input, dff)          assign / always
   | push `vld`、pop `rdy` | 只看 `state_val` | Moore：不组合依赖对端，两个进程直连不成环（§6.2） |
   | push 的数据字段 | 按状态取不同值时，与 `vld` 一起在 `comb_<端口>` 的 `case (state_val)` 里选值，值可读 input / dff | 按状态选择 |
   | `Dff(N)` 端口 | 寄存器本身 | 寄存器输出 |
-  | `exportState` | `state_set_o = \|action`，`state_next_o` / `state_val_o` 直接接 | 观测（§6.5） |
+  | `exportState` | `state_set_o = state_move`，`state_next_o` / `state_val_o` 直接接 | 观测（§6.5） |
 
 - **进程之间**只经端口和 channel 通信（§5.3），每个进程内部仍是上面的形状。
 
@@ -130,6 +130,7 @@ output               = g(state_val, action, input, dff)          assign / always
 | `x.bits(hi, lo)` | 取 hi 到 lo 的位段 | N | hi − lo + 1 |
 | `c ? a : b` | 二选一；`c` 1 位，`a` / `b` 同宽 | 1 / N / N | N |
 | `Select(sel, { K: v, ... }, d)` | 按 `sel` 多选一，没有命中的键取 `d` | M / N … / N | N |
+| `Select(1, { c: v, ... }, d)` | 按书写顺序取第一个成立的 1 位条件 `c` 的值，都不成立取 `d` | 1 … / N … / N | N |
 
 - 数字字面量取另一侧信号的位宽，不必写 `Const(8, 0xff)`。值超出位宽、或两侧都是字面量时，编译期报错。
 - 其余运算符编译期报错：`==` / `!=`（统一写 `===` / `!==`）、`+ - * / %`、`<< >> >>>`、`**`。这些计算写成用户 SV 函数（§2.3）。
@@ -140,7 +141,7 @@ output               = g(state_val, action, input, dff)          assign / always
 - 比较只按无符号（**决定**）。DSL 不提供有符号类型，也不提供有符号比较；需要有符号判断时调用用户函数，这是 §2.3 的典型用法。
 - 位宽不一致编译期报错（**决定**）。
 - `?:` 原样生成 SV 的 `?:`；两臂都是数字字面量时取上下文的位宽（例如 `x.pulse(c ? 1 : 2)`），否则取另一臂的位宽。`const x = c0 ? v0 : c1 ? v1 : d` 这样 else 臂接着是 `?:`、至少两个条件的链，生成 `always_comb begin : comb_x`，每个条件一行 `if (c0) x = v0;` / `else if (c1) x = v1;`，最后 `else x = d;`，按书写顺序就是优先级；只有一个条件的 `?:` 和写在表达式里的 `?:` 仍是一行。
-- `Select(sel, { K0: v0, K1: v1, ... }, d)` 是按同一个选择信号的多路选择，代替一长串 `((sel === K0) & v0) | ((sel === K1) & v1) | ...` 或嵌套 `?:`。`sel` 是 `@SvEnum` 类型时，键写该枚举的成员名（`{ RETRAIN: a, L1: b }`）；`sel` 是普通信号时，键写整数字面量（`{ 1: a, 3: b }`），值必须放得进 `sel` 的位宽。键不能重复，至少一个。各值与 `d` 同宽，同为一种枚举或都不是；数字字面量取其他值的位宽，全是字面量时取上下文位宽。`const x = Select(...)` 生成 `always_comb begin : comb_x` 里的一个 `case (sel)`，每个键一行，`default:` 取 `d`；写在表达式里时生成等价的 `(sel == K0) ? v0 : ((sel == K1) ? v1 : d)`。
+- `Select(sel, { K0: v0, K1: v1, ... }, d)` 是按同一个选择信号的多路选择，代替一长串 `((sel === K0) & v0) | ((sel === K1) & v1) | ...` 或嵌套 `?:`。`sel` 是 `@SvEnum` 类型时，键写该枚举的成员名（`{ RETRAIN: a, L1: b }`）；`sel` 是普通信号时，键写整数字面量（`{ 1: a, 3: b }`），值必须放得进 `sel` 的位宽。键不能重复，至少一个。各值与 `d` 同宽，同为一种枚举或都不是；数字字面量取其他值的位宽，全是字面量时取上下文位宽。`const x = Select(...)` 生成 `always_comb begin : comb_x` 里的一个 `case (sel)`，每个键一行，`default:` 取 `d`；写在表达式里时生成等价的 `(sel == K0) ? v0 : ((sel == K1) ? v1 : d)`。`Select(1, { cond_a: v0, cond_b: v1 }, d)`（或 `Select(ALWAYS_1, ...)`）是按书写顺序的优先级选择：键是 1 位信号的名字（端口或 `const` 线；复合条件先用 `const` 起名），取第一个成立的条件对应的值，都不成立取 `d`，用来代替多层嵌套的 `?:`。`const x = Select(1, ...)` 生成 `always_comb begin : comb_x` 里的 `if / else if / else`，条件为 X / Z 时落到后面的分支；条件不保证互斥，所以不生成 `unique case (1'b1)`。写在表达式里时，生成器另起一根组合线 `state_sel_<序号>`（块名 `comb_state_sel_<序号>`）。
 - 优先级沿用 ES 解析结果。ES 的 `===` 比 `&` 结合得紧，与 SV 中 `==` 和 `&` 的相对次序一致；生成 SV 时统一加满括号，不依赖两边优先级逐条相同。
 
 这些运算符在 ES 运行时对对象没有意义：Bun 实测 `{} & !{}` 得 `0`，`==` 比较引用；TC39 的运算符重载提案已于 2023-11 撤回。DSL 源码从不执行（§8.2），运算符的含义由编译器从 AST 赋予。初稿里 `msg_valid & !skip & (msg_val == const_val)` 的写法因此成立，只需把 `==` 改成 `===`：
@@ -157,7 +158,7 @@ WaitMsg: await next_cond.wait(1);
 assign next_cond = msg_valid & !skip & (msg_val == 8'hff);
 assign is_wr     = cmd[31] & (cmd[27:24] == 4'h3);
 // in the next-state block (§6.5):
-//   WaitMsg: if (next_cond) begin state_next = X; action.enter_X = 1'b1; end
+//   WaitMsg: if (next_cond) begin {state_move, state_next} = {1'b1, X}; end
 ```
 
 - DSL 的 `===` / `!==` 生成 SV 的 `==` / `!=`。SV 的 `===` 是四态逐位比较，语义不同，不生成。
@@ -286,8 +287,35 @@ package cmp_fsm_pkg;
   } cmp_fsm_state_e;
 
   typedef struct packed {
-    logic enter_HOLD;
+    logic IDLE;
+    logic HOLD;
+  } cmp_fsm_state_flags_t;
+
+  function automatic cmp_fsm_state_flags_t cmp_fsm_decode_state(input cmp_fsm_state_e value);
+    cmp_fsm_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      HOLD: flags.HOLD = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    cmp_fsm_state_flags_t enter;
+    cmp_fsm_state_flags_t leave;
   } cmp_fsm_action_t;
+
+  function automatic cmp_fsm_action_t cmp_fsm_build_action(input cmp_fsm_state_e cur, input cmp_fsm_state_e nxt, input logic move);
+    cmp_fsm_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = cmp_fsm_decode_state(nxt);
+      a.leave = cmp_fsm_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module cmp_fsm
@@ -304,31 +332,33 @@ module cmp_fsm
   output logic [7:0] mag,
   output logic       alarm
 );
-  cmp_fsm_state_e  state_val, state_next;
+  cmp_fsm_state_e state_val, state_next;
+  logic           fn_lt_s8_0, state_move;
+  logic [7:0]     fn_abs8_0;
+  /* verilator lint_off UNUSEDSIGNAL */
   cmp_fsm_action_t action;
-  logic            fn_lt_s8_0;
-  logic [7:0]      fn_abs8_0;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   assign fn_lt_s8_0 = num_pkg::lt_s8(err, limit);
   assign fn_abs8_0  = num_pkg::abs8(err);
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (vld & fn_lt_s8_0) begin
-          state_next        = HOLD;
-          action.enter_HOLD = 1'b1;
+          {state_move, state_next} = {1'b1, HOLD};
         end
       HOLD:
         if (vld & !fn_lt_s8_0) begin
-          state_next = IDLE;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = cmp_fsm_pkg::cmp_fsm_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -342,12 +372,12 @@ module cmp_fsm
   always_ff @(posedge clk or negedge rst_n) begin : ff_mag
     if (!rst_n) begin
       mag <= 8'h00;
-    end else if (action.enter_HOLD) begin
+    end else if (action.enter.HOLD) begin
       mag <= fn_abs8_0;
     end
   end
   // alarm.pulse()
-  assign alarm = action.enter_HOLD;
+  assign alarm = action.enter.HOLD;
 endmodule
 ```
 
@@ -468,10 +498,37 @@ package cfg_load_pkg;
   } cfg_load_state_e;
 
   typedef struct packed {
-    logic enter_LO_WAIT;
-    logic enter_HI_WAIT;
-    logic enter_IDLE;
+    logic IDLE;
+    logic LO_WAIT;
+    logic HI_WAIT;
+  } cfg_load_state_flags_t;
+
+  function automatic cfg_load_state_flags_t cfg_load_decode_state(input cfg_load_state_e value);
+    cfg_load_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      LO_WAIT: flags.LO_WAIT = 1'b1;
+      HI_WAIT: flags.HI_WAIT = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    cfg_load_state_flags_t enter;
+    cfg_load_state_flags_t leave;
   } cfg_load_action_t;
+
+  function automatic cfg_load_action_t cfg_load_build_action(input cfg_load_state_e cur, input cfg_load_state_e nxt, input logic move);
+    cfg_load_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = cfg_load_decode_state(nxt);
+      a.leave = cfg_load_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 // Loads two config registers after go.
@@ -493,32 +550,33 @@ module cfg_load
   output logic [15:0] lo,
   output logic [15:0] hi
 );
-  cfg_load_state_e  state_val, state_next;
+  cfg_load_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   cfg_load_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
-          state_next           = LO_WAIT;
-          action.enter_LO_WAIT = 1'b1;
+          {state_move, state_next} = {1'b1, LO_WAIT};
         end
       LO_WAIT:
         if (rd_ack) begin
-          state_next           = HI_WAIT;
-          action.enter_HI_WAIT = 1'b1;
+          {state_move, state_next} = {1'b1, HI_WAIT};
         end
       HI_WAIT:
         if (rd_ack) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = cfg_load_pkg::cfg_load_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -529,22 +587,23 @@ module cfg_load
   end
 
   // done.pulse()
-  assign done   = action.enter_IDLE;
+  assign done   = action.enter.IDLE;
   // this.req.pulse()
-  assign rd_req = action.enter_LO_WAIT | action.enter_HI_WAIT;
+  assign rd_req = action.enter.LO_WAIT | action.enter.HI_WAIT;
   // this.addr.pulse(a)
   always_comb begin : comb_rd_addr
+    rd_addr = 8'h00;
     unique case (1'b1)
-      action.enter_LO_WAIT: rd_addr = 8'h10;
-      action.enter_HI_WAIT: rd_addr = 8'h14;
-      default:              rd_addr = 8'h00;
+      action.enter.LO_WAIT: rd_addr = 8'h10;
+      action.enter.HI_WAIT: rd_addr = 8'h14;
+      default:              ;
     endcase
   end
   // lo.set(a)
   always_ff @(posedge clk or negedge rst_n) begin : ff_lo
     if (!rst_n) begin
       lo <= 16'h0000;
-    end else if (action.enter_HI_WAIT) begin
+    end else if (action.enter.HI_WAIT) begin
       lo <= rd_data;
     end
   end
@@ -552,7 +611,7 @@ module cfg_load
   always_ff @(posedge clk or negedge rst_n) begin : ff_hi
     if (!rst_n) begin
       hi <= 16'h0000;
-    end else if (action.enter_IDLE) begin
+    end else if (action.enter.IDLE) begin
       hi <= rd_data;
     end
   end
@@ -669,10 +728,37 @@ package cmd_post_pkg;
   } cmd_post_state_e;
 
   typedef struct packed {
-    logic enter_SEND;
-    logic leave_SEND;
-    logic leave_FLUSH;
+    logic IDLE;
+    logic SEND;
+    logic FLUSH;
+  } cmd_post_state_flags_t;
+
+  function automatic cmd_post_state_flags_t cmd_post_decode_state(input cmd_post_state_e value);
+    cmd_post_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      SEND: flags.SEND = 1'b1;
+      FLUSH: flags.FLUSH = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    cmd_post_state_flags_t enter;
+    cmd_post_state_flags_t leave;
   } cmd_post_action_t;
+
+  function automatic cmd_post_action_t cmd_post_build_action(input cmd_post_state_e cur, input cmd_post_state_e nxt, input logic move);
+    cmd_post_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = cmd_post_decode_state(nxt);
+      a.leave = cmd_post_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module cmd_post
@@ -693,36 +779,37 @@ module cmd_post
   output cmd_pkg::cmd_e last,
   output cmd_pkg::cmd_e sent
 );
-  cmd_post_state_e  state_val, state_next;
+  cmd_post_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   cmd_post_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
-          state_next        = SEND;
-          action.enter_SEND = 1'b1;
+          {state_move, state_next} = {1'b1, SEND};
         end
       SEND:
         if (cmd_rdy) begin
-          action.leave_SEND = 1'b1;
           if (last == cmd_pkg::CMD_WRITE) begin
-            state_next = FLUSH;
+            {state_move, state_next} = {1'b1, FLUSH};
           end else begin
-            state_next = IDLE;
+            {state_move, state_next} = {1'b1, IDLE};
           end
         end
       FLUSH:
         if (cmd_rdy) begin
-          action.leave_FLUSH = 1'b1;
-          state_next         = IDLE;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = cmd_post_pkg::cmd_post_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -746,16 +833,17 @@ module cmd_post
   always_ff @(posedge clk or negedge rst_n) begin : ff_last
     if (!rst_n) begin
       last <= cmd_pkg::CMD_NOP;
-    end else if (action.enter_SEND) begin
+    end else if (action.enter.SEND) begin
       last <= we ? cmd_pkg::CMD_WRITE : cmd_pkg::CMD_READ;
     end
   end
   // sent.pulse(last.val) / sent.pulse(Cmd.FLUSH)
   always_comb begin : comb_sent
+    sent = cmd_pkg::CMD_NOP;
     unique case (1'b1)
-      action.leave_SEND:  sent = last;
-      action.leave_FLUSH: sent = cmd_pkg::CMD_FLUSH;
-      default:            sent = cmd_pkg::CMD_NOP;
+      action.leave.SEND:  sent = last;
+      action.leave.FLUSH: sent = cmd_pkg::CMD_FLUSH;
+      default:            ;
     endcase
   end
 endmodule
@@ -792,10 +880,10 @@ endmodule
 
 ### 3.2 段与状态的对应（核心规则）
 
-第 K 个 `await` 与第 K+1 个 `await` 之间的段，在 `enter_S(K+1)` 这一拍执行，其中：
+第 K 个 `await` 与第 K+1 个 `await` 之间的段，在 `action.enter.S(K+1)` 这一拍执行，其中：
 
 ```text
-enter_S(K+1) = state_is_S(K) & cond(K)
+action.enter.S(K+1) = state_is_S(K) & cond(K)
 ```
 
 S(K+1) 是第 K+1 个 `await` 的等待状态，名字是该 `await` 语句上的标签。段里的动作写在标签之前，发生在进入这个状态的那一拍：读法是「做完这些动作，进入 SendMsg 等待」。
@@ -841,10 +929,37 @@ package fsm_drive_signal_pkg;
   } fsm_drive_signal_state_e;
 
   typedef struct packed {
-    logic enter_SEND_MSG;
-    logic enter_MSG_SENT;
-    logic enter_IDLE;
+    logic IDLE;
+    logic SEND_MSG;
+    logic MSG_SENT;
+  } fsm_drive_signal_state_flags_t;
+
+  function automatic fsm_drive_signal_state_flags_t fsm_drive_signal_decode_state(input fsm_drive_signal_state_e value);
+    fsm_drive_signal_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      SEND_MSG: flags.SEND_MSG = 1'b1;
+      MSG_SENT: flags.MSG_SENT = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    fsm_drive_signal_state_flags_t enter;
+    fsm_drive_signal_state_flags_t leave;
   } fsm_drive_signal_action_t;
+
+  function automatic fsm_drive_signal_action_t fsm_drive_signal_build_action(input fsm_drive_signal_state_e cur, input fsm_drive_signal_state_e nxt, input logic move);
+    fsm_drive_signal_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = fsm_drive_signal_decode_state(nxt);
+      a.leave = fsm_drive_signal_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module fsm_drive_signal
@@ -868,35 +983,36 @@ module fsm_drive_signal
   output fsm_drive_signal_state_e state_next_o,
   output fsm_drive_signal_state_e state_val_o
 );
-  fsm_drive_signal_state_e  state_val, state_next;
+  fsm_drive_signal_state_e state_val, state_next;
+  logic                    state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   fsm_drive_signal_action_t action;
-  logic                     join_SEND_MSG, a_done, a_fin_val, b_done, b_fin_val;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic                    join_SEND_MSG, a_done, a_fin_val, b_done, b_fin_val;
 
   assign join_SEND_MSG = (a_done | a_fin_val) & (b_done | b_fin_val);
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (cond_init) begin
-          state_next            = SEND_MSG;
-          action.enter_SEND_MSG = 1'b1;
+          {state_move, state_next} = {1'b1, SEND_MSG};
         end
       SEND_MSG:
         if (join_SEND_MSG) begin
-          state_next            = MSG_SENT;
-          action.enter_MSG_SENT = 1'b1;
+          {state_move, state_next} = {1'b1, MSG_SENT};
         end
       MSG_SENT:
         if (cond_a) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = fsm_drive_signal_pkg::fsm_drive_signal_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -913,8 +1029,8 @@ module fsm_drive_signal
   always_ff @(posedge clk or negedge rst_n) begin : ff_a_fin
     if (!rst_n) begin
       a_fin_val <= 1'b0;
-    end else if (a_done | action.enter_MSG_SENT) begin
-      a_fin_val <= ~action.enter_MSG_SENT;
+    end else if (a_done | action.enter.MSG_SENT) begin
+      a_fin_val <= ~action.enter.MSG_SENT;
     end
   end
 
@@ -925,13 +1041,13 @@ module fsm_drive_signal
   always_ff @(posedge clk or negedge rst_n) begin : ff_b_fin
     if (!rst_n) begin
       b_fin_val <= 1'b0;
-    end else if (b_done | action.enter_MSG_SENT) begin
-      b_fin_val <= ~action.enter_MSG_SENT;
+    end else if (b_done | action.enter.MSG_SENT) begin
+      b_fin_val <= ~action.enter.MSG_SENT;
     end
   end
 
   // exportState
-  assign state_set_o  = |action;
+  assign state_set_o  = state_move;
   assign state_next_o = state_next;
   assign state_val_o  = state_val;
 endmodule
@@ -940,7 +1056,7 @@ endmodule
 | DSL | SV |
 |---|---|
 | `IDLE:` / `SendMsg:` / `MsgSent:` 标签 | 状态类型 `fsm_drive_signal_state_e` 的成员 `IDLE` / `SEND_MSG` / `MSG_SENT`：标签转成大写下划线（§3.5） |
-| `await cond_init.wait(1)` 在 IDLE | 次态块的 `IDLE` 分支：`if (cond_init)` 里同时写 `state_next = SEND_MSG` 和 `action.enter_SEND_MSG = 1'b1` |
+| `await cond_init.wait(1)` 在 IDLE | 次态块的 `IDLE` 分支：`if (cond_init)` 里写 `{state_move, state_next} = {1'b1, SEND_MSG}`；`action.enter.SEND_MSG` 由 `fsm_drive_signal_build_action` 从它译出 |
 | 段内 `fifo_a.push(0x00)` | 停在 `SEND_MSG` 期间 `fifo_a_vld = 1`，握手过的分支由 `a_fin_val` 停发（§6.2、§6.3） |
 | `await Promise.all([a_done, b_done])` | `join_SEND_MSG` 与 `a_fin_val` / `b_fin_val`（§6.3） |
 | 循环体末尾 | 回边 `MSG_SENT → IDLE`：回到 `while (true)` 开头的入口状态（§3.4） |
@@ -988,7 +1104,7 @@ ES 规定 `break L` / `continue L` 只能指向**包住**当前语句的那条�
 - 声明语句不能带标签：`S: const x = await …` 是 ES 语法错误（`Cannot use a declaration in a single-statement context`，实测）。需要返回值时先 `let r;`，再写带标签的赋值。
 - ES 只禁止嵌套的同名标签。同一方法内的所有状态名必须唯一，由编译器检查。
 - 标签必须是合法的 SV 标识符。ES 标识符允许 Unicode 和以 `$` 开头，SV 不允许，由编译器检查。
-- **enum 成员名一律大写（决定）**：标签按「小写或数字后接大写处断开、连续大写在最后一个大写前断开」转成大写下划线：`SendMsg` → `SEND_MSG`，`WaitAck` → `WAIT_ACK`，`HTTPReq` → `HTTP_REQ`，`Work0` → `WORK0`，`IDLE` 不变。`enter_*` / `leave_*` 用转换后的名字。两个标签转换后相同（`SendMsg` 与 `SEND_MSG`）时报错。`@Fsm({ statePrefix })` 再给 enum 成员加前缀（§6.5）。
+- **enum 成员名一律大写（决定）**：标签按「小写或数字后接大写处断开、连续大写在最后一个大写前断开」转成大写下划线：`SendMsg` → `SEND_MSG`，`WaitAck` → `WAIT_ACK`，`HTTPReq` → `HTTP_REQ`，`Work0` → `WORK0`，`IDLE` 不变。`action.enter` / `action.leave` 的成员用转换后的名字。两个标签转换后相同（`SendMsg` 与 `SEND_MSG`）时报错。`@Fsm({ statePrefix })` 再给 enum 成员加前缀（§6.5）。
 - 没有标签的 `await` 生成匿名状态 `S<序号>`，序号是它在 enum 里的位置（源码顺序，从 0 起）；与作者的标签重名时报错。平铺展开进来的匿名状态是 `<调用标签>_S<序号>`。
 - 平铺展开的子状态机或接口方法，状态名是 `<调用标签>_<被调用方的标签>`，嵌套调用逐层加前缀（`SCAN_READ_WAIT`）；被调用方的标签只在它自己的方法里唯一即可（§5）。
 - 末段没有 `await`，所以没有状态可命名。
@@ -1006,14 +1122,16 @@ ES 规定 `break L` / `continue L` 只能指向**包住**当前语句的那条�
 - **每个环至少经过一个 `await`（决定）**。没有 `await` 的环在硬件里是组合环，编译期报错。有了这条，「从一个 `await` 走到下一个 `await`」一定会停。
 - **不支持 `for`（决定）**，包括计数循环和 `for…of`。编译期展开计数循环会让状态数乘以次数，嵌套时相乘；而且 JS 的循环变量不是信号，DSL 也没有 `+`。计数交给外部计数器（脉冲清零、加一，「到数」作为条件读回），或写成用户函数（§2.3）。
 - 一次迭代里发起的 Future（不带 `await` 的 `push` / `pop`）必须在同一次迭代内 join，否则就是悬空 Future（§6.3）。
-- 段被分支或循环条件分成几截时，条件之前的动作挂在 **`leave_S`**（S 的离开脉冲，不管去哪个状态），条件之后的动作挂在具体的 `enter_T`。`leave_S` 与 `enter_T` 一样，只在有消费者时生成，并在同一个次态块里赋值（§6.5）。
-- `enter_T` 只合并执行同一段动作的边。到达同一个 T 的几条边若动作不同（例如末段回到入口和 `catch` 走完回到入口），动作挂在各自的 `leave_S` 或按边生成的 `<S>_to_<T>` 上，不挂在共用的 `enter_T` 上（§3.7.1）。
-- **控制信号命名（决定）**：都是 `action` 结构体（`<module>_action_t`）的成员，每个成员只在对应的 move 那一拍为 1。
-  - `enter_T`：进入 T 的所有边（含 T 的自环）。
-  - `leave_S`：离开 S 的所有边（含出错出口）。
-  - `A_to_B`：只有 A→B 这一条（或几条平行的）边；平行边动作不同时加序号 `A_to_B_0`、`A_to_B_1`。
-  - `keep_S`：S 的自环，即条件成立后走回 S 的那条边；不是 `S_to_S`。条件不成立、停在 S 等待时没有 move，`keep_S` 为 0。只有自环上的动作与其他进入 S 的边不同时才单独生成，否则合并在 `enter_S` 里。
-- 循环开头、第一个 `await` 之前的动作有多个前驱（第一次进入、回边），每个前驱在次态块里各写一次，份数等于前驱数。
+- 段被分支或循环条件分成几截时，条件之前的动作挂在 **`action.leave.S`**（S 的离开脉冲，不管去哪个状态），条件之后的动作挂在具体的 `action.enter.T`。`enter` / `leave` 对每个状态都有一位，由 `<模块名>_build_action` 从 `state_val` / `state_next` / `state_move` 译出，不在次态块里赋值（§6.5）。
+- `action.enter.T` 只在进入 T 的所有边都执行同一个动作时使用。到达同一个 T 的几条边若动作不同（例如末段回到入口和 `catch` 走完回到入口），动作挂在各自的 `action.leave.S`、`action.border.<名字>` 或单边的 `action.move.<S>_to_<T>` 上，不挂在共用的 `action.enter.T` 上（§3.7.1）。
+- **控制信号命名（决定）**：都是规范化 `action` 结构体（`<module>_action_t`，`{ enter, leave[, move][, border] }`）的成员，每个成员只在对应的 move 那一拍为 1。
+  - `action.enter.T`：进入 T 的所有边（含 T 的自环）。每个状态一位，成员名是 enum 成员名。
+  - `action.leave.S`：离开 S 的所有边（含出错出口）。每个状态一位，成员名是 enum 成员名。
+  - `action.move.A_to_B`：只有 A→B 这一对状态之间的边，等于 `leave.A & enter.B`。每对 `(A, B)` 只有一个信号，不带序号；`move` 只含被动作用到的边。
+  - `action.move.keep_S`：S 的自环，即条件成立后走回 S 的那条边；不是 `S_to_S`。条件不成立、停在 S 等待时没有 move，`keep_S` 为 0。只有自环上的动作与其他进入 S 的边不同时才单独生成，否则合并在 `action.enter.S` 里。
+  - `action.border.<名字>`：同一个 `Escape` 的两个以上出错出口的汇总（§3.7）。
+- **只影响动作的分支（决定）**：次态块只保留决定去向的分支。同一对 `(A, B)` 上只决定某个动作是否执行、或写哪个值的 `if` / `else`，不拆成几条带序号的边，而是写进这个动作自己的驱动块：在 `action.move.A_to_B`（或覆盖这些边的 `enter` / `leave` / `border`）那一行下面展开 `if (c) ... else ...`。条件不成立的一臂没有写入时，`Dff` 保持、输出为 0、`external` 的 `Dff` 的 `_set` 为 0。条件仍是 SV 的 `if`，X / Z 落到 `else`，与次态块里的分支语义相同。等待条件和去向不同的分支不在这里重复：它们已经由 `action` 成员表达。
+- 循环开头、第一个 `await` 之前的动作有多个前驱（第一次进入、回边）：次态块里每个前驱各写一次去向，动作只在驱动处写一次，挂在覆盖这些边的 `action` 成员上（通常是 `action.enter.<S>`）。
 - 循环名、块名与状态名在同一命名空间里，不能重名。
 - 顶层状态机的 `while (true)` 之外不能有别的循环包住第一个 `await`（§3.4）；`while (true)` 循环体内第一个 `await` 之前也不能有循环：那时没有可以采样条件的离开拍。
 
@@ -1074,9 +1192,39 @@ package burst_ctl_pkg;
   } burst_ctl_state_e;
 
   typedef struct packed {
-    logic enter_FETCH;
-    logic leave_BEAT;
+    logic IDLE;
+    logic FETCH;
+    logic BEAT;
+    logic ACK;
+  } burst_ctl_state_flags_t;
+
+  function automatic burst_ctl_state_flags_t burst_ctl_decode_state(input burst_ctl_state_e value);
+    burst_ctl_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      FETCH: flags.FETCH = 1'b1;
+      BEAT: flags.BEAT = 1'b1;
+      ACK: flags.ACK = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    burst_ctl_state_flags_t enter;
+    burst_ctl_state_flags_t leave;
   } burst_ctl_action_t;
+
+  function automatic burst_ctl_action_t burst_ctl_build_action(input burst_ctl_state_e cur, input burst_ctl_state_e nxt, input logic move);
+    burst_ctl_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = burst_ctl_decode_state(nxt);
+      a.leave = burst_ctl_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module burst_ctl
@@ -1097,52 +1245,53 @@ module burst_ctl
   output logic beat_ack,
   input  logic ack
 );
-  burst_ctl_state_e  state_val, state_next;
+  burst_ctl_state_e state_val, state_next;
+  logic             state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   burst_ctl_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
           if (more) begin
-            state_next         = FETCH;
-            action.enter_FETCH = 1'b1;
+            {state_move, state_next} = {1'b1, FETCH};
           end else begin
-            state_next = IDLE;
+            {state_move, state_next} = {1'b1, IDLE};
           end
         end
       FETCH:
         if (req_rdy) begin
           if (burst) begin
-            state_next = BEAT;
+            {state_move, state_next} = {1'b1, BEAT};
           end else begin
-            state_next = ACK;
+            {state_move, state_next} = {1'b1, ACK};
           end
         end
       BEAT:
         if (beat_vld) begin
-          action.leave_BEAT = 1'b1;
           if (burst) begin
-            state_next = BEAT;
+            {state_move, state_next} = {1'b1, BEAT};
           end else begin
-            state_next = ACK;
+            {state_move, state_next} = {1'b1, ACK};
           end
         end
       ACK:
         if (ack) begin
           if (more) begin
-            state_next         = FETCH;
-            action.enter_FETCH = 1'b1;
+            {state_move, state_next} = {1'b1, FETCH};
           end else begin
-            state_next = IDLE;
+            {state_move, state_next} = {1'b1, IDLE};
           end
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = burst_ctl_pkg::burst_ctl_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -1153,17 +1302,17 @@ module burst_ctl
   end
 
   // req.pulse()
-  assign req      = action.enter_FETCH;
+  assign req      = action.enter.FETCH;
   // beat_ack.pulse()
-  assign beat_ack = action.leave_BEAT;
+  assign beat_ack = action.leave.BEAT;
 endmodule
 ```
 
 | DSL | SV |
 |---|---|
 | `while (more)` | `IDLE` 和 `ACK` 分支里的 `if (more)`：进入与回边各写一次 |
-| 循环体开头的 `req.pulse()` | `enter_FETCH`，在两个前驱分支里各置一次 |
-| `Beat:` 之后、内层条件之前的 `beat_ack.pulse()` | `leave_BEAT`：不管去 `BEAT` 还是 `ACK` 都发 |
+| 循环体开头的 `req.pulse()` | `action.enter.FETCH`：进入与回边两个前驱共用，只写一次 |
+| `Beat:` 之后、内层条件之前的 `beat_ack.pulse()` | `action.leave.BEAT`：不管去 `BEAT` 还是 `ACK` 都发 |
 | 外层循环退出、循环体末尾 | `state_next = IDLE`：回到 `while (true)` 开头（§3.4） |
 
 #### 3.6.1 `break` / `continue` 与跳转标签
@@ -1172,7 +1321,7 @@ endmodule
 
 - 不带标签的 `break` / `continue` 作用于最内层循环；带标签的可以跳出多层循环。
 - 块标签只能 `break`，等于一条向前的边，不形成环。
-- `break` 之后的动作（例如循环后面的 `found.pulse()`）由所有到达那里的边共用，挂在 `enter_<目标状态>` 上。
+- `break` 之后的动作（例如循环后面的 `found.pulse()`）由所有到达那里的边共用，挂在 `action.enter.<目标状态>` 上。
 - 要跳到任意指定状态（例如 `FATAL`）时，ES 没有 `goto`，用 §3.7 的 `throw Raise()` 或 `Escape`。
 - 用 `break` 离开 `try` 块是正常出口：不进 `catch`，也不做 §3.7 的在途清理，所以区域内发起的 Future 必须在 `break` 之前已经 join（§6.3）。
 
@@ -1221,8 +1370,39 @@ package scan_ctl_pkg;
   } scan_ctl_state_e;
 
   typedef struct packed {
-    logic enter_REPORT;
+    logic IDLE;
+    logic ROW;
+    logic COL;
+    logic REPORT;
+  } scan_ctl_state_flags_t;
+
+  function automatic scan_ctl_state_flags_t scan_ctl_decode_state(input scan_ctl_state_e value);
+    scan_ctl_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      ROW: flags.ROW = 1'b1;
+      COL: flags.COL = 1'b1;
+      REPORT: flags.REPORT = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    scan_ctl_state_flags_t enter;
+    scan_ctl_state_flags_t leave;
   } scan_ctl_action_t;
+
+  function automatic scan_ctl_action_t scan_ctl_build_action(input scan_ctl_state_e cur, input scan_ctl_state_e nxt, input logic move);
+    scan_ctl_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = scan_ctl_decode_state(nxt);
+      a.leave = scan_ctl_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module scan_ctl
@@ -1244,55 +1424,55 @@ module scan_ctl
   // result
   output logic found
 );
-  scan_ctl_state_e  state_val, state_next;
+  scan_ctl_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   scan_ctl_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
           if (row_more) begin
-            state_next = ROW;
+            {state_move, state_next} = {1'b1, ROW};
           end else begin
-            state_next          = REPORT;
-            action.enter_REPORT = 1'b1;
+            {state_move, state_next} = {1'b1, REPORT};
           end
         end
       ROW:
         if (row_rdy) begin
           if (col_more) begin
-            state_next = COL;
+            {state_move, state_next} = {1'b1, COL};
           end else if (row_more) begin
-            state_next = ROW;
+            {state_move, state_next} = {1'b1, ROW};
           end else begin
-            state_next          = REPORT;
-            action.enter_REPORT = 1'b1;
+            {state_move, state_next} = {1'b1, REPORT};
           end
         end
       COL:
         if (col_rdy) begin
           if (hit) begin
-            state_next          = REPORT;
-            action.enter_REPORT = 1'b1;
+            {state_move, state_next} = {1'b1, REPORT};
           end else if (col_more) begin
-            state_next = COL;
+            {state_move, state_next} = {1'b1, COL};
           end else if (row_more) begin
-            state_next = ROW;
+            {state_move, state_next} = {1'b1, ROW};
           end else begin
-            state_next          = REPORT;
-            action.enter_REPORT = 1'b1;
+            {state_move, state_next} = {1'b1, REPORT};
           end
         end
       REPORT:
         if (ack) begin
-          state_next = IDLE;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = scan_ctl_pkg::scan_ctl_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -1303,7 +1483,7 @@ module scan_ctl
   end
 
   // found.pulse()
-  assign found = action.enter_REPORT;
+  assign found = action.enter.REPORT;
 endmodule
 ```
 
@@ -1311,8 +1491,8 @@ endmodule
 |---|---|
 | `Outer:` 循环标签 | 不生成 enum 成员 |
 | `break Outer` | `COL` 分支里 `if (hit)` → `REPORT` |
-| 外层循环自然结束 | 同样到 `REPORT`，与 `break Outer` 共用 `enter_REPORT` |
-| 循环后的 `found.pulse()` | `found = enter_REPORT`：三条到达 `REPORT` 的边都发 |
+| 外层循环自然结束 | 同样到 `REPORT`，与 `break Outer` 共用 `action.enter.REPORT` |
+| 循环后的 `found.pulse()` | `found = action.enter.REPORT`：三条到达 `REPORT` 的边都发 |
 
 ### 3.7 异常区域：`try` / `catch`
 
@@ -1386,9 +1566,41 @@ package work_ctl_pkg;
   } work_ctl_state_e;
 
   typedef struct packed {
-    logic enter_FATAL;
-    logic enter_RECOVERY;
+    logic IDLE;
+    logic WORK0;
+    logic WORK1;
+    logic RECOVERY;
+    logic FATAL;
+  } work_ctl_state_flags_t;
+
+  function automatic work_ctl_state_flags_t work_ctl_decode_state(input work_ctl_state_e value);
+    work_ctl_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      WORK0: flags.WORK0 = 1'b1;
+      WORK1: flags.WORK1 = 1'b1;
+      RECOVERY: flags.RECOVERY = 1'b1;
+      FATAL: flags.FATAL = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    work_ctl_state_flags_t enter;
+    work_ctl_state_flags_t leave;
   } work_ctl_action_t;
+
+  function automatic work_ctl_action_t work_ctl_build_action(input work_ctl_state_e cur, input work_ctl_state_e nxt, input logic move);
+    work_ctl_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = work_ctl_decode_state(nxt);
+      a.leave = work_ctl_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module work_ctl
@@ -1410,51 +1622,54 @@ module work_ctl
   output logic clr,
   output logic halt
 );
-  work_ctl_state_e  state_val, state_next;
+  work_ctl_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   work_ctl_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
           if (more) begin
-            state_next = WORK0;
+            {state_move, state_next} = {1'b1, WORK0};
           end else begin
-            state_next = IDLE;
+            {state_move, state_next} = {1'b1, IDLE};
           end
         end
-      WORK0:
+      WORK0, WORK1, RECOVERY:
         if (fatal) begin
-          state_next         = FATAL;
-          action.enter_FATAL = 1'b1;
-        end else if (err) begin
-          state_next            = RECOVERY;
-          action.enter_RECOVERY = 1'b1;
-        end else if (a_done) begin
-          state_next = WORK1;
-        end
-      WORK1:
-        if (fatal) begin
-          state_next         = FATAL;
-          action.enter_FATAL = 1'b1;
-        end else if (err) begin
-          state_next            = RECOVERY;
-          action.enter_RECOVERY = 1'b1;
-        end else if (b_done) begin
-          if (more) begin
-            state_next = WORK0;
-          end else begin
-            state_next = IDLE;
-          end
-        end
-      RECOVERY:
-        if (fatal) begin
-          state_next         = FATAL;
-          action.enter_FATAL = 1'b1;
-        end else if (rec_done) begin
-          state_next = IDLE;
+          {state_move, state_next} = {1'b1, FATAL};
+        end else begin
+          unique case (state_val)
+            WORK0, WORK1:
+              if (err) begin
+                {state_move, state_next} = {1'b1, RECOVERY};
+              end else begin
+                unique case (state_val)
+                  WORK0:
+                    if (a_done) begin
+                      {state_move, state_next} = {1'b1, WORK1};
+                    end
+                  WORK1:
+                    if (b_done) begin
+                      if (more) begin
+                        {state_move, state_next} = {1'b1, WORK0};
+                      end else begin
+                        {state_move, state_next} = {1'b1, IDLE};
+                      end
+                    end
+                  default: ;
+                endcase
+              end
+            RECOVERY:
+              if (rec_done) begin
+                {state_move, state_next} = {1'b1, IDLE};
+              end
+            default: ;
+          endcase
         end
       FATAL:
         state_next = FATAL;
@@ -1462,6 +1677,8 @@ module work_ctl
         state_next = IDLE;
     endcase
   end
+
+  assign action = work_ctl_pkg::work_ctl_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -1472,12 +1689,12 @@ module work_ctl
   end
 
   // clr.pulse()
-  assign clr = action.enter_RECOVERY;
+  assign clr = action.enter.RECOVERY;
   // halt.set(1)
   always_ff @(posedge clk or negedge rst_n) begin : ff_halt
     if (!rst_n) begin
       halt <= 1'b0;
-    end else if (action.enter_FATAL) begin
+    end else if (action.enter.FATAL) begin
       halt <= 1'b1;
     end
   end
@@ -1486,9 +1703,9 @@ endmodule
 
 | DSL | SV |
 |---|---|
-| `Escape(err)` 所在的 `try` 块 | `WORK0`、`WORK1` 分支里排在正常条件之前的 `else if (err)` |
-| 外层 `Escape(fatal)` | 外层区域内每个状态（含内层 `catch` 的 `RECOVERY`）最前面的 `if (fatal)` |
-| `catch` 里的第一个动作 `clr.pulse()` | `enter_RECOVERY`：所有出错出口共用 |
+| `Escape(err)` 所在的 `try` 块 | 标签组 `WORK0, WORK1:` 下的 `if (err)`，只写一次；`else` 里再按状态分 `unique case (state_val)` |
+| 外层 `Escape(fatal)` | 外层区域的标签组 `WORK0, WORK1, RECOVERY:`（含内层 `catch` 的 `RECOVERY`）下最前面的 `if (fatal)`，只写一次 |
+| `catch` 里的第一个动作 `clr.pulse()` | `action.enter.RECOVERY`：所有出错出口共用 |
 | `catch` 走完、循环体末尾 | `RECOVERY` 的 `rec_done` → `IDLE`（§3.4） |
 | `FATAL: await ALWAYS_0.wait(1)` | `FATAL: state_next = FATAL`，复位之外不再离开 |
 
@@ -1499,10 +1716,12 @@ endmodule
 - **写法**：`Escape(...)` 只能写在 `try` 块开头，条件是 1 位信号表达式，不能是常量，不能读 `let`；`catch` 必须写成 `catch {`，不能绑定变量（没有异常值可接）；不支持 `finally`。`try` 块里可以不写 `Escape`，只用 `throw Raise()` 进入 `catch`。可选的第二个参数是字符串字面量的名字，`Escape(c, "abort")`，只用来给出错门控线命名（见下面「在途工作的清理」），`esc_<名字>` 必须是合法的 SV 标识符。
 - **主动跳转**：分支里要主动进入 `catch` 时写 `throw Raise()`，它在当前段结束时跳进最近的 `catch`：这一段里 `throw` 之前的动作和 `catch` 第一段的动作在同一拍执行。内层 `catch` 里再写 `throw Raise()`，就把错误升级给外层。不在任何 `try` 块里的 `throw Raise()` 是编译期错误。平铺展开的子状态机里也可以写，跳到调用点外面最近的 `catch`。
 - **陷阱状态**：写成 `await ALWAYS_0.wait(1)`，复位之外永不离开。
-- **`catch` 的入口**：`catch` 里第一个 `await` 之前的动作，挂在所有出错出口共用的 `enter_<catch 的第一个状态>` 上，与循环开头多前驱的处理一致（§3.6）。
+- **`catch` 的入口**：`catch` 里第一个 `await` 之前的动作，挂在所有出错出口共用的 `action.enter.<catch 的第一个状态>` 上，与循环开头多前驱的处理一致（§3.6）。
 - **在途工作的清理（决定）**：平铺展开进来的子状态机状态就是区域内的状态，同样受 `Escape` 约束，不需要额外的 `abort` 口。例化的实例是独立进程，不受父级 `Escape` 影响；要它中止，父级通过 channel 发消息。`Caller` 的调用（§5.4）不能写在 `try` 块里：出错出口会把服务实例留在调用中途，下一次调用就会卡住。作者声明的 `Dff` 保持原值，需要复位就在 `catch` 里显式 `set`。在 push / pop 状态经出错出口离开，`vld` / `rdy` 在出错条件成立的那一拍就撤掉（生成 `(state_val == S) & !c`），对端不会完成一个状态机没有接收的握手；撤掉 `vld` 是否被对端协议允许由作者负责（§10）。`c` 是该状态所有 `Escape` 条件的或；它不只是一个信号（或其取反）时，生成器为每个不同的 `c` 声明一根门控线，各握手的 `vld` / `rdy` 写成 `(state_val == S) & !esc_abort`，不在每一行重复整条表达式。最内层的 `Escape` 代表这根线（在内层区域里就在所有外层区域里）：写了名字的取 `esc_<名字>`（`Escape(want_disable | want_link_reset, "abort")` → `assign esc_abort = !en | fatal | (want_disable | want_link_reset);`）；没写名字、条件是单个信号时取 `esc_<信号名>`（`Escape(fatal)` → `esc_fatal`）；其余按首次使用编号 `esc_<序号>`。名字已被另一根门控线占用时加 `_1`、`_2`。Future（§6.3）实现后，区域内发起、尚未 join 的 Future 随出错出口放弃，生成器把它们的 `fin` 清零。
 - **`IDLE` 由作者写**：顶层状态机的初始状态就是第一个 `await` 的标签，`IDLE`、`FATAL`、`Recovery` 都是作者起的名字，不是保留字。
-- **出错出口与 `leave_S`**：经 `Escape` 离开 S 时执行的是 `catch` 的第一段，不执行 S 后面的段。`leave_S` 表示「这一拍离开 S」，出错出口也算；所以 S 段里的动作只在 S 自己的条件成立时执行，带出错出口的状态，其段动作由 `S_to_T` 一类信号驱动，不会是 `leave_S`（§3.7.1 的 `RUN_to_IDLE`）。
+- **出错出口与 `action.leave.S`**：经 `Escape` 离开 S 时执行的是 `catch` 的第一段，不执行 S 后面的段。`action.leave.S` 表示「这一拍离开 S」，出错出口也算；所以 S 段里的动作只在 S 自己的条件成立时执行，带出错出口的状态，其段动作由 `action.move.S_to_T` 一类信号驱动，不会是 `action.leave.S`（§3.7.1 的 `action.move.RUN_to_IDLE`）。出错出口与正常出口到达同一个 T、动作又不同时，仍只有一个 `action.move.S_to_T`，区别写成驱动块里对出错条件的 `if`（§3.6）。
+- **区域只判断一次（决定）**：同一个 `Escape` 覆盖的状态在 `comb_state` 的 `unique case (state_val)` 里合成一组标签（`WORK0, WORK1, RECOVERY:`），出错条件写一次；`else` 里再嵌套 `unique case (state_val)` 写各状态自己的去向，内层区域同样处理。状态寄存器和 enum 不变，只是次态块的写法。
+- **`action.border.<名字>`**：一个 `Escape` 的出错出口来自两个以上状态、其动作又不能用 `action.enter` / `action.leave` 整体表达时，这些边汇总成一个信号：目标的 `enter` 与各来源 `leave` 之或相与，在 `<模块名>_build_action` 里构造。名字取 `Escape` 的名字参数；没写名字、条件是单个信号时取信号名；其余为 `esc_<序号>`，所以会产生 border 的 `Escape` 建议写名字。这个 `Escape` 能到达多个目标状态、只汇总其中一个时，名字后面加 `_to_<目标状态>`。
 
 #### 3.7.1 示例：软复位
 
@@ -1549,10 +1768,43 @@ package soft_rst_ctl_pkg;
   } soft_rst_ctl_state_e;
 
   typedef struct packed {
-    logic enter_RESET;
-    logic enter_RUN;
+    logic IDLE;
+    logic RUN;
+    logic RESET;
+  } soft_rst_ctl_state_flags_t;
+
+  function automatic soft_rst_ctl_state_flags_t soft_rst_ctl_decode_state(input soft_rst_ctl_state_e value);
+    soft_rst_ctl_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      RUN: flags.RUN = 1'b1;
+      RESET: flags.RESET = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
     logic RUN_to_IDLE;
+  } soft_rst_ctl_move_t;
+
+  typedef struct packed {
+    soft_rst_ctl_state_flags_t enter;
+    soft_rst_ctl_state_flags_t leave;
+    soft_rst_ctl_move_t        move;
   } soft_rst_ctl_action_t;
+
+  function automatic soft_rst_ctl_action_t soft_rst_ctl_build_action(input soft_rst_ctl_state_e cur, input soft_rst_ctl_state_e nxt, input logic move);
+    soft_rst_ctl_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = soft_rst_ctl_decode_state(nxt);
+      a.leave = soft_rst_ctl_decode_state(cur);
+      a.move.RUN_to_IDLE = a.leave.RUN & a.enter.IDLE;
+    end
+    return a;
+  endfunction
 endpackage
 
 module soft_rst_ctl
@@ -1570,37 +1822,41 @@ module soft_rst_ctl
   output logic clean_start,
   input  logic clean_done
 );
-  soft_rst_ctl_state_e  state_val, state_next;
+  soft_rst_ctl_state_e state_val, state_next;
+  logic                state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   soft_rst_ctl_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
-      IDLE:
+      IDLE, RUN:
         if (force_reset) begin
-          state_next         = RESET;
-          action.enter_RESET = 1'b1;
-        end else if (go) begin
-          state_next       = RUN;
-          action.enter_RUN = 1'b1;
-        end
-      RUN:
-        if (force_reset) begin
-          state_next         = RESET;
-          action.enter_RESET = 1'b1;
-        end else if (stop) begin
-          state_next         = IDLE;
-          action.RUN_to_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, RESET};
+        end else begin
+          unique case (state_val)
+            IDLE:
+              if (go) begin
+                {state_move, state_next} = {1'b1, RUN};
+              end
+            RUN:
+              if (stop) begin
+                {state_move, state_next} = {1'b1, IDLE};
+              end
+            default: ;
+          endcase
         end
       RESET:
         if (clean_done) begin
-          state_next = IDLE;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = soft_rst_ctl_pkg::soft_rst_ctl_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -1616,22 +1872,22 @@ module soft_rst_ctl
       active <= 1'b0;
     end else begin
       unique case (1'b1)
-        action.enter_RUN:                       active <= 1'b1;
-        action.RUN_to_IDLE, action.enter_RESET: active <= 1'b0;
-        default:                                ;
+        action.enter.RESET, action.move.RUN_to_IDLE: active <= 1'b0;
+        action.enter.RUN:                            active <= 1'b1;
+        default:                                     ;
       endcase
     end
   end
   // clean_start.pulse()
-  assign clean_start = action.enter_RESET;
+  assign clean_start = action.enter.RESET;
 endmodule
 ```
 
 | DSL | SV |
 |---|---|
-| `try` 包住第一个 `await` | `IDLE` 分支也有 `if (force_reset)` |
-| `catch` 里的 `active.set(0)`、`clean_start.pulse()` | `enter_RESET`：所有出错出口共用 |
-| 循环体末尾的 `active.set(0)` | `RUN_to_IDLE`：只在 `stop` 成立时发出；`RUN → RESET` 和 `RESET → IDLE` 都不执行它，所以既不是 `leave_RUN` 也不是 `enter_IDLE`（§3.6） |
+| `try` 包住第一个 `await` | `IDLE` 也在标签组 `IDLE, RUN:` 里，受同一个 `if (force_reset)` 约束 |
+| `catch` 里的 `active.set(0)`、`clean_start.pulse()` | `action.enter.RESET`：所有出错出口共用 |
+| 循环体末尾的 `active.set(0)` | `action.move.RUN_to_IDLE`：只在 `stop` 成立时发出；`RUN → RESET` 和 `RESET → IDLE` 都不执行它，所以既不是 `action.leave.RUN` 也不是 `action.enter.IDLE`（§3.6） |
 | `RESET: await clean_done.wait(1)` 之后到循环体末尾 | `RESET` 的 `clean_done` → `IDLE` |
 
 - 与强制复位的区别：RESET 是普通状态，进入时执行 `catch` 的清理动作，等待清理完成；作者声明的 `Dff` 不会自动回到复位值，要清什么在 `catch` 里显式 `set`。生成器只按 §3.7 清理在途的 `pending` / `fin` 和子状态机。
@@ -1727,10 +1983,43 @@ package err_ctl_pkg;
   } err_ctl_state_e;
 
   typedef struct packed {
-    logic enter_CLEAN2;
-    logic enter_CLEAN1;
-    logic enter_CLEAN0;
+    logic IDLE;
+    logic WORK0;
+    logic WORK1;
+    logic CLEAN2;
+    logic CLEAN1;
+    logic CLEAN0;
+  } err_ctl_state_flags_t;
+
+  function automatic err_ctl_state_flags_t err_ctl_decode_state(input err_ctl_state_e value);
+    err_ctl_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      WORK0: flags.WORK0 = 1'b1;
+      WORK1: flags.WORK1 = 1'b1;
+      CLEAN2: flags.CLEAN2 = 1'b1;
+      CLEAN1: flags.CLEAN1 = 1'b1;
+      CLEAN0: flags.CLEAN0 = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    err_ctl_state_flags_t enter;
+    err_ctl_state_flags_t leave;
   } err_ctl_action_t;
+
+  function automatic err_ctl_action_t err_ctl_build_action(input err_ctl_state_e cur, input err_ctl_state_e nxt, input logic move);
+    err_ctl_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = err_ctl_decode_state(nxt);
+      a.leave = err_ctl_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module err_ctl
@@ -1757,77 +2046,69 @@ module err_ctl
   output logic c1_start,
   output logic c2_start
 );
-  err_ctl_state_e  state_val, state_next;
+  err_ctl_state_e state_val, state_next;
+  logic           state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   err_ctl_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
           if (more) begin
-            state_next = WORK0;
+            {state_move, state_next} = {1'b1, WORK0};
           end else begin
-            state_next = IDLE;
+            {state_move, state_next} = {1'b1, IDLE};
           end
         end
-      WORK0:
+      WORK0, WORK1:
         if (e0 | e1 | e2) begin
           if (e1 | e2) begin
             if (e2) begin
-              state_next          = CLEAN2;
-              action.enter_CLEAN2 = 1'b1;
+              {state_move, state_next} = {1'b1, CLEAN2};
             end else begin
-              state_next          = CLEAN1;
-              action.enter_CLEAN1 = 1'b1;
+              {state_move, state_next} = {1'b1, CLEAN1};
             end
           end else begin
-            state_next          = CLEAN0;
-            action.enter_CLEAN0 = 1'b1;
+            {state_move, state_next} = {1'b1, CLEAN0};
           end
-        end else if (a_done) begin
-          state_next = WORK1;
-        end
-      WORK1:
-        if (e0 | e1 | e2) begin
-          if (e1 | e2) begin
-            if (e2) begin
-              state_next          = CLEAN2;
-              action.enter_CLEAN2 = 1'b1;
-            end else begin
-              state_next          = CLEAN1;
-              action.enter_CLEAN1 = 1'b1;
-            end
-          end else begin
-            state_next          = CLEAN0;
-            action.enter_CLEAN0 = 1'b1;
-          end
-        end else if (b_done) begin
-          if (more) begin
-            state_next = WORK0;
-          end else begin
-            state_next = IDLE;
-          end
+        end else begin
+          unique case (state_val)
+            WORK0:
+              if (a_done) begin
+                {state_move, state_next} = {1'b1, WORK1};
+              end
+            WORK1:
+              if (b_done) begin
+                if (more) begin
+                  {state_move, state_next} = {1'b1, WORK0};
+                end else begin
+                  {state_move, state_next} = {1'b1, IDLE};
+                end
+              end
+            default: ;
+          endcase
         end
       CLEAN2:
         if (c2_done) begin
-          state_next          = CLEAN1;
-          action.enter_CLEAN1 = 1'b1;
+          {state_move, state_next} = {1'b1, CLEAN1};
         end
       CLEAN1:
         if (c1_done) begin
-          state_next          = CLEAN0;
-          action.enter_CLEAN0 = 1'b1;
+          {state_move, state_next} = {1'b1, CLEAN0};
         end
       CLEAN0:
         if (c0_done) begin
-          state_next = IDLE;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = err_ctl_pkg::err_ctl_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -1838,11 +2119,11 @@ module err_ctl
   end
 
   // c0_start.pulse()
-  assign c0_start = action.enter_CLEAN0;
+  assign c0_start = action.enter.CLEAN0;
   // c1_start.pulse()
-  assign c1_start = action.enter_CLEAN1;
+  assign c1_start = action.enter.CLEAN1;
   // c2_start.pulse()
-  assign c2_start = action.enter_CLEAN2;
+  assign c2_start = action.enter.CLEAN2;
 endmodule
 ```
 
@@ -1915,9 +2196,37 @@ package step_ctl_pkg;
   } step_ctl_state_e;
 
   typedef struct packed {
-    logic enter_STEP_B_BUSY;
-    logic leave_STEP_B_BUSY;
+    logic STEP_A;
+    logic STEP_B_BUSY;
+    logic STEP_C;
+  } step_ctl_state_flags_t;
+
+  function automatic step_ctl_state_flags_t step_ctl_decode_state(input step_ctl_state_e value);
+    step_ctl_state_flags_t flags;
+    flags = '0;
+    case (value)
+      STEP_A: flags.STEP_A = 1'b1;
+      STEP_B_BUSY: flags.STEP_B_BUSY = 1'b1;
+      STEP_C: flags.STEP_C = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    step_ctl_state_flags_t enter;
+    step_ctl_state_flags_t leave;
   } step_ctl_action_t;
+
+  function automatic step_ctl_action_t step_ctl_build_action(input step_ctl_state_e cur, input step_ctl_state_e nxt, input logic move);
+    step_ctl_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = step_ctl_decode_state(nxt);
+      a.leave = step_ctl_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module step_ctl
@@ -1935,35 +2244,37 @@ module step_ctl
   output logic b_cnt_clr,
   output logic b_send_vld
 );
-  step_ctl_state_e  state_val, state_next;
+  step_ctl_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   step_ctl_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       STEP_A:
         if (cond_a) begin
           if (rg_user_config_do_step_b) begin
-            state_next               = STEP_B_BUSY;
-            action.enter_STEP_B_BUSY = 1'b1;
+            {state_move, state_next} = {1'b1, STEP_B_BUSY};
           end else begin
-            state_next = STEP_C;
+            {state_move, state_next} = {1'b1, STEP_C};
           end
         end
       STEP_B_BUSY:
         if (b_go) begin
-          action.leave_STEP_B_BUSY = 1'b1;
-          state_next               = STEP_C;
+          {state_move, state_next} = {1'b1, STEP_C};
         end
       STEP_C:
         if (cond_c) begin
-          state_next = STEP_A;
+          {state_move, state_next} = {1'b1, STEP_A};
         end
       default:
         state_next = STEP_A;
     endcase
   end
+
+  assign action = step_ctl_pkg::step_ctl_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -1974,9 +2285,9 @@ module step_ctl
   end
 
   // cnt_clr.pulse()
-  assign b_cnt_clr  = action.enter_STEP_B_BUSY;
+  assign b_cnt_clr  = action.enter.STEP_B_BUSY;
   // send_vld.pulse()
-  assign b_send_vld = action.leave_STEP_B_BUSY;
+  assign b_send_vld = action.leave.STEP_B_BUSY;
 endmodule
 ```
 
@@ -1985,10 +2296,10 @@ endmodule
 | `if (rg_user_config_do_step_b)` | `STEP_A` 分支里的两路次态选择 |
 | `StepB: await this.do_step_b({...})` | 不生成调用状态，也不生成模块：`do_step_b` 的 `Busy:` 成为 `STEP_B_BUSY` |
 | `do_step_b` 第一个 `await` 之前的 `cnt_clr.pulse()` | 进入 `STEP_B_BUSY` 的 move，端口按名字换成调用方的 `b_cnt_clr` |
-| `do_step_b` 末段的 `send_vld.pulse()` | `leave_STEP_B_BUSY`，与调用点之后的代码同属一段 |
+| `do_step_b` 末段的 `send_vld.pulse()` | `action.leave.STEP_B_BUSY`，与调用点之后的代码同属一段 |
 
 - 分支只改变次态选择：`STEP_A` 分支里是一个两路选择，叶子都是常量，符合 §6.5 的识别条件。
-- 只有被用到的 move 才生成信号。`enter_STEP_C` 没有动作，不生成。
+- `action.enter` / `action.leave` 对每个状态都有一位，没有动作用到的位（这里的 `action.enter.STEP_C`）悬空；`action.move` 只含被动作用到的边。
 - 同一段里的多个分支条件采样同一拍。
 - **决定**：某一拍的条件值不能留到后面的段再用，因为那需要一个寄存器；要用请显式写 `Dff`（§2.5）。
 - 初稿里 `do_step_b()` 没有 `await`。子状态机的调用是状态，必须写 `await`，否则编译期报错。
@@ -2149,11 +2460,37 @@ package dump_check_pkg;
   } dump_check_state_e;
 
   typedef struct packed {
-    logic leave_IDLE;
-    logic enter_SCAN_WAIT_ACK;
-    logic leave_SCAN_WAIT_ACK;
-    logic enter_IDLE;
+    logic IDLE;
+    logic SCAN_ISSUE;
+    logic SCAN_WAIT_ACK;
+  } dump_check_state_flags_t;
+
+  function automatic dump_check_state_flags_t dump_check_decode_state(input dump_check_state_e value);
+    dump_check_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      SCAN_ISSUE: flags.SCAN_ISSUE = 1'b1;
+      SCAN_WAIT_ACK: flags.SCAN_WAIT_ACK = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    dump_check_state_flags_t enter;
+    dump_check_state_flags_t leave;
   } dump_check_action_t;
+
+  function automatic dump_check_action_t dump_check_build_action(input dump_check_state_e cur, input dump_check_state_e nxt, input logic move);
+    dump_check_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = dump_check_decode_state(nxt);
+      a.leave = dump_check_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module dump_check
@@ -2177,15 +2514,18 @@ module dump_check
   input  logic        rd_ack,
   input  logic [31:0] rd_data
 );
-  dump_check_state_e  state_val, state_next;
+  dump_check_state_e state_val, state_next;
+  logic              state_move;
+  logic [6:0]        fn_inc7_0;
+  logic [6:0]        scan_hits_next;
+  logic [6:0]        fn_inc7_1;
+  logic [31:0]       fn_add32_0;
+  logic [31:0]       scan_addr_val;
+  logic [6:0]        scan_idx_val;
+  logic [6:0]        scan_hits_val;
+  /* verilator lint_off UNUSEDSIGNAL */
   dump_check_action_t action;
-  logic [6:0]         fn_inc7_0;
-  logic [6:0]         scan_hits_next;
-  logic [6:0]         fn_inc7_1;
-  logic [31:0]        fn_add32_0;
-  logic [31:0]        scan_addr_val;
-  logic [6:0]         scan_idx_val;
-  logic [6:0]         scan_hits_val;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   assign fn_inc7_0      = dump_pkg::inc7(scan_idx_val);
   assign scan_hits_next = (rd_data == cfg_pattern) ? fn_inc7_1 : scan_hits_val;
@@ -2193,33 +2533,28 @@ module dump_check
   assign fn_add32_0     = dump_pkg::add32(scan_addr_val, cfg_step);
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (check) begin
-          action.leave_IDLE = 1'b1;
-          state_next        = SCAN_ISSUE;
+          {state_move, state_next} = {1'b1, SCAN_ISSUE};
         end
       SCAN_ISSUE:
-        begin
-          state_next                 = SCAN_WAIT_ACK;
-          action.enter_SCAN_WAIT_ACK = 1'b1;
-        end
+        {state_move, state_next} = {1'b1, SCAN_WAIT_ACK};
       SCAN_WAIT_ACK:
         if (rd_ack) begin
-          action.leave_SCAN_WAIT_ACK = 1'b1;
           if (fn_inc7_0 != cfg_num) begin
-            state_next = SCAN_ISSUE;
+            {state_move, state_next} = {1'b1, SCAN_ISSUE};
           end else begin
-            state_next        = IDLE;
-            action.enter_IDLE = 1'b1;
+            {state_move, state_next} = {1'b1, IDLE};
           end
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = dump_check_pkg::dump_check_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -2233,24 +2568,24 @@ module dump_check
   always_ff @(posedge clk or negedge rst_n) begin : ff_hit_cnt
     if (!rst_n) begin
       hit_cnt <= 7'h00;
-    end else if (action.enter_IDLE) begin
+    end else if (action.enter.IDLE) begin
       hit_cnt <= scan_hits_next;
     end
   end
   // check_done.pulse()
-  assign check_done = action.enter_IDLE;
+  assign check_done = action.enter.IDLE;
   // rd_req.pulse()
-  assign rd_req     = action.enter_SCAN_WAIT_ACK;
+  assign rd_req     = action.enter.SCAN_WAIT_ACK;
   // rd_addr.pulse(addr.val)
-  assign rd_addr    = {32{action.enter_SCAN_WAIT_ACK}} & scan_addr_val;
+  assign rd_addr    = action.enter.SCAN_WAIT_ACK ? scan_addr_val : 32'h00000000;
   // addr.set(cfg_base) / addr.set(dump_pkg.add32(addr.val, cfg_step))
   always_ff @(posedge clk or negedge rst_n) begin : ff_scan_addr
     if (!rst_n) begin
       scan_addr_val <= 32'h00000000;
     end else begin
       unique case (1'b1)
-        action.leave_IDLE:          scan_addr_val <= cfg_base;
-        action.leave_SCAN_WAIT_ACK: scan_addr_val <= fn_add32_0;
+        action.leave.IDLE:          scan_addr_val <= cfg_base;
+        action.leave.SCAN_WAIT_ACK: scan_addr_val <= fn_add32_0;
         default:                    ;
       endcase
     end
@@ -2261,8 +2596,8 @@ module dump_check
       scan_idx_val <= 7'h00;
     end else begin
       unique case (1'b1)
-        action.leave_IDLE:          scan_idx_val <= 7'h00;
-        action.leave_SCAN_WAIT_ACK: scan_idx_val <= fn_inc7_0;
+        action.leave.IDLE:          scan_idx_val <= 7'h00;
+        action.leave.SCAN_WAIT_ACK: scan_idx_val <= fn_inc7_0;
         default:                    ;
       endcase
     end
@@ -2273,8 +2608,8 @@ module dump_check
       scan_hits_val <= 7'h00;
     end else begin
       unique case (1'b1)
-        action.leave_IDLE:          scan_hits_val <= 7'h00;
-        action.leave_SCAN_WAIT_ACK: scan_hits_val <= scan_hits_next;
+        action.leave.IDLE:          scan_hits_val <= 7'h00;
+        action.leave.SCAN_WAIT_ACK: scan_hits_val <= scan_hits_next;
         default:                    ;
       endcase
     end
@@ -2286,7 +2621,7 @@ endmodule
 |---|---|
 | `Scan: hits = await this.dump_scan({...})` | 不生成模块：`dump_scan` 的 `Issue` / `WaitAck` 成为 `SCAN_ISSUE` / `SCAN_WAIT_ACK`；端口按名字换成调用方的 `rd_req`、`cfg_base` 等 |
 | `dump_scan` 里的 `const addr = Dff(32)` 等 | 每个调用点一份：`ff_scan_addr` / `scan_addr_val`，名字加调用标签前缀 |
-| 第一个 `await` 之前的三个 `set` | `leave_IDLE`：在离开 `IDLE`、进入扫描的那一拍执行 |
+| 第一个 `await` 之前的三个 `set` | `action.leave.IDLE`：在离开 `IDLE`、进入扫描的那一拍执行 |
 | `return hits_next` 与 `hit_cnt.set(hits)` | `hits` 就是 `scan_hits_next`，与 `return` 同属离开 `SCAN_WAIT_ACK` 的那一段：`u_hit_cnt.next = scan_hits_next` |
 | `Issue: await ALWAYS_1.wait(1)` | 条件恒成立：`SCAN_ISSUE` 分支不写 `if`，下一拍就离开，让 `addr` 先装好 |
 | `(rd_data === cfg_pattern) ? ... : hits.val` | 组合线 `scan_hits_next`，SV 的 `?:` |
@@ -2410,11 +2745,39 @@ package dump_server_pkg;
   } dump_server_state_e;
 
   typedef struct packed {
-    logic leave_CMD;
-    logic enter_SCAN_WAIT_ACK;
-    logic leave_SCAN_WAIT_ACK;
-    logic enter_RSP;
+    logic CMD;
+    logic SCAN_ISSUE;
+    logic SCAN_WAIT_ACK;
+    logic RSP;
+  } dump_server_state_flags_t;
+
+  function automatic dump_server_state_flags_t dump_server_decode_state(input dump_server_state_e value);
+    dump_server_state_flags_t flags;
+    flags = '0;
+    case (value)
+      CMD: flags.CMD = 1'b1;
+      SCAN_ISSUE: flags.SCAN_ISSUE = 1'b1;
+      SCAN_WAIT_ACK: flags.SCAN_WAIT_ACK = 1'b1;
+      RSP: flags.RSP = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    dump_server_state_flags_t enter;
+    dump_server_state_flags_t leave;
   } dump_server_action_t;
+
+  function automatic dump_server_action_t dump_server_build_action(input dump_server_state_e cur, input dump_server_state_e nxt, input logic move);
+    dump_server_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = dump_server_decode_state(nxt);
+      a.leave = dump_server_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 // One scan per request: pops the pattern, pushes the hit count.
@@ -2441,17 +2804,20 @@ module dump_server
   input  logic        rd_ack,
   input  logic [31:0] rd_data
 );
-  dump_server_state_e  state_val, state_next;
+  dump_server_state_e state_val, state_next;
+  logic               state_move;
+  logic [6:0]         fn_inc7_0;
+  logic [6:0]         scan_hits_next;
+  logic [6:0]         fn_inc7_1;
+  logic [31:0]        fn_add32_0;
+  logic [31:0]        pattern_val;
+  logic [6:0]         count_val;
+  logic [31:0]        scan_addr_val;
+  logic [6:0]         scan_idx_val;
+  logic [6:0]         scan_hits_val;
+  /* verilator lint_off UNUSEDSIGNAL */
   dump_server_action_t action;
-  logic [6:0]          fn_inc7_0;
-  logic [6:0]          scan_hits_next;
-  logic [6:0]          fn_inc7_1;
-  logic [31:0]         fn_add32_0;
-  logic [31:0]         pattern_val;
-  logic [6:0]          count_val;
-  logic [31:0]         scan_addr_val;
-  logic [6:0]          scan_idx_val;
-  logic [6:0]          scan_hits_val;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   assign fn_inc7_0      = dump_pkg::inc7(scan_idx_val);
   assign scan_hits_next = (rd_data == pattern_val) ? fn_inc7_1 : scan_hits_val;
@@ -2459,37 +2825,32 @@ module dump_server
   assign fn_add32_0     = dump_pkg::add32(scan_addr_val, cfg_step);
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       CMD:
         if (req_vld) begin
-          action.leave_CMD = 1'b1;
-          state_next       = SCAN_ISSUE;
+          {state_move, state_next} = {1'b1, SCAN_ISSUE};
         end
       SCAN_ISSUE:
-        begin
-          state_next                 = SCAN_WAIT_ACK;
-          action.enter_SCAN_WAIT_ACK = 1'b1;
-        end
+        {state_move, state_next} = {1'b1, SCAN_WAIT_ACK};
       SCAN_WAIT_ACK:
         if (rd_ack) begin
-          action.leave_SCAN_WAIT_ACK = 1'b1;
           if (fn_inc7_0 != cfg_num) begin
-            state_next = SCAN_ISSUE;
+            {state_move, state_next} = {1'b1, SCAN_ISSUE};
           end else begin
-            state_next       = RSP;
-            action.enter_RSP = 1'b1;
+            {state_move, state_next} = {1'b1, RSP};
           end
         end
       RSP:
         if (rsp_rdy) begin
-          state_next = CMD;
+          {state_move, state_next} = {1'b1, CMD};
         end
       default:
         state_next = CMD;
     endcase
   end
+
+  assign action = dump_server_pkg::dump_server_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -2505,14 +2866,14 @@ module dump_server
   assign rsp_vld  = state_val == RSP;
   assign rsp_data = count_val;
   // rd_req.pulse()
-  assign rd_req   = action.enter_SCAN_WAIT_ACK;
+  assign rd_req   = action.enter.SCAN_WAIT_ACK;
   // rd_addr.pulse(addr.val)
-  assign rd_addr  = {32{action.enter_SCAN_WAIT_ACK}} & scan_addr_val;
+  assign rd_addr  = action.enter.SCAN_WAIT_ACK ? scan_addr_val : 32'h00000000;
   // pattern.set(p)
   always_ff @(posedge clk or negedge rst_n) begin : ff_pattern
     if (!rst_n) begin
       pattern_val <= 32'h00000000;
-    end else if (action.leave_CMD) begin
+    end else if (action.leave.CMD) begin
       pattern_val <= req_data;
     end
   end
@@ -2520,7 +2881,7 @@ module dump_server
   always_ff @(posedge clk or negedge rst_n) begin : ff_count
     if (!rst_n) begin
       count_val <= 7'h00;
-    end else if (action.enter_RSP) begin
+    end else if (action.enter.RSP) begin
       count_val <= scan_hits_next;
     end
   end
@@ -2530,8 +2891,8 @@ module dump_server
       scan_addr_val <= 32'h00000000;
     end else begin
       unique case (1'b1)
-        action.leave_CMD:           scan_addr_val <= cfg_base;
-        action.leave_SCAN_WAIT_ACK: scan_addr_val <= fn_add32_0;
+        action.leave.CMD:           scan_addr_val <= cfg_base;
+        action.leave.SCAN_WAIT_ACK: scan_addr_val <= fn_add32_0;
         default:                    ;
       endcase
     end
@@ -2542,8 +2903,8 @@ module dump_server
       scan_idx_val <= 7'h00;
     end else begin
       unique case (1'b1)
-        action.leave_CMD:           scan_idx_val <= 7'h00;
-        action.leave_SCAN_WAIT_ACK: scan_idx_val <= fn_inc7_0;
+        action.leave.CMD:           scan_idx_val <= 7'h00;
+        action.leave.SCAN_WAIT_ACK: scan_idx_val <= fn_inc7_0;
         default:                    ;
       endcase
     end
@@ -2554,8 +2915,8 @@ module dump_server
       scan_hits_val <= 7'h00;
     end else begin
       unique case (1'b1)
-        action.leave_CMD:           scan_hits_val <= 7'h00;
-        action.leave_SCAN_WAIT_ACK: scan_hits_val <= scan_hits_next;
+        action.leave.CMD:           scan_hits_val <= 7'h00;
+        action.leave.SCAN_WAIT_ACK: scan_hits_val <= scan_hits_next;
         default:                    ;
       endcase
     end
@@ -2574,8 +2935,37 @@ package dump_client_pkg;
   } dump_client_state_e;
 
   typedef struct packed {
-    logic enter_IDLE;
+    logic IDLE;
+    logic REQ;
+    logic RSP;
+  } dump_client_state_flags_t;
+
+  function automatic dump_client_state_flags_t dump_client_decode_state(input dump_client_state_e value);
+    dump_client_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      REQ: flags.REQ = 1'b1;
+      RSP: flags.RSP = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    dump_client_state_flags_t enter;
+    dump_client_state_flags_t leave;
   } dump_client_action_t;
+
+  function automatic dump_client_action_t dump_client_build_action(input dump_client_state_e cur, input dump_client_state_e nxt, input logic move);
+    dump_client_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = dump_client_decode_state(nxt);
+      a.leave = dump_client_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 // Software front end: each check sends one request to the server.
@@ -2600,33 +2990,35 @@ module dump_client
   input  logic        rd_ack,
   input  logic [31:0] rd_data
 );
-  dump_client_state_e  state_val, state_next;
+  dump_client_state_e state_val, state_next;
+  logic               req_vld, req_rdy, rsp_vld, rsp_rdy, state_move;
+  logic [31:0]        req_data;
+  logic [6:0]         rsp_data;
+  /* verilator lint_off UNUSEDSIGNAL */
   dump_client_action_t action;
-  logic                req_vld, req_rdy, rsp_vld, rsp_rdy;
-  logic [31:0]         req_data;
-  logic [6:0]          rsp_data;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (check) begin
-          state_next = REQ;
+          {state_move, state_next} = {1'b1, REQ};
         end
       REQ:
         if (req_rdy) begin
-          state_next = RSP;
+          {state_move, state_next} = {1'b1, RSP};
         end
       RSP:
         if (rsp_vld) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = dump_client_pkg::dump_client_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -2657,12 +3049,12 @@ module dump_client
   always_ff @(posedge clk or negedge rst_n) begin : ff_hit_cnt
     if (!rst_n) begin
       hit_cnt <= 7'h00;
-    end else if (action.enter_IDLE) begin
+    end else if (action.enter.IDLE) begin
       hit_cnt <= rsp_data;
     end
   end
   // check_done.pulse()
-  assign check_done = action.enter_IDLE;
+  assign check_done = action.enter.IDLE;
   // req.push(cfg_pattern)
   assign req_vld    = state_val == REQ;
   assign req_data   = cfg_pattern;
@@ -2815,9 +3207,41 @@ package reg_mgr_pkg;
   } reg_mgr_state_e;
 
   typedef struct packed {
-    logic enter_WR_REQ;
-    logic enter_IDLE;
+    logic IDLE;
+    logic RD_REQ;
+    logic RD_RSP;
+    logic WR_REQ;
+    logic WR_RSP;
+  } reg_mgr_state_flags_t;
+
+  function automatic reg_mgr_state_flags_t reg_mgr_decode_state(input reg_mgr_state_e value);
+    reg_mgr_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      RD_REQ: flags.RD_REQ = 1'b1;
+      RD_RSP: flags.RD_RSP = 1'b1;
+      WR_REQ: flags.WR_REQ = 1'b1;
+      WR_RSP: flags.WR_RSP = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    reg_mgr_state_flags_t enter;
+    reg_mgr_state_flags_t leave;
   } reg_mgr_action_t;
+
+  function automatic reg_mgr_action_t reg_mgr_build_action(input reg_mgr_state_e cur, input reg_mgr_state_e nxt, input logic move);
+    reg_mgr_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = reg_mgr_decode_state(nxt);
+      a.leave = reg_mgr_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 // Reads the status register, then writes it back to the control register.
@@ -2839,43 +3263,44 @@ module reg_mgr
   input  logic        bus_ack,
   input  logic [31:0] bus_rdata
 );
-  reg_mgr_state_e  state_val, state_next;
+  reg_mgr_state_e state_val, state_next;
+  logic           reg_req_vld, reg_req_rdy, reg_req_we, reg_rsp_vld, reg_rsp_rdy, state_move;
+  logic [7:0]     reg_req_addr;
+  logic [31:0]    reg_req_wdata;
+  logic [31:0]    reg_rsp_data;
+  /* verilator lint_off UNUSEDSIGNAL */
   reg_mgr_action_t action;
-  logic            reg_req_vld, reg_req_rdy, reg_req_we, reg_rsp_vld, reg_rsp_rdy;
-  logic [7:0]      reg_req_addr;
-  logic [31:0]     reg_req_wdata;
-  logic [31:0]     reg_rsp_data;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
-          state_next = RD_REQ;
+          {state_move, state_next} = {1'b1, RD_REQ};
         end
       RD_REQ:
         if (reg_req_rdy) begin
-          state_next = RD_RSP;
+          {state_move, state_next} = {1'b1, RD_RSP};
         end
       RD_RSP:
         if (reg_rsp_vld) begin
-          state_next          = WR_REQ;
-          action.enter_WR_REQ = 1'b1;
+          {state_move, state_next} = {1'b1, WR_REQ};
         end
       WR_REQ:
         if (reg_req_rdy) begin
-          state_next = WR_RSP;
+          {state_move, state_next} = {1'b1, WR_RSP};
         end
       WR_RSP:
         if (reg_rsp_vld) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = reg_mgr_pkg::reg_mgr_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -2904,12 +3329,12 @@ module reg_mgr
   );
 
   // done.pulse()
-  assign done = action.enter_IDLE;
+  assign done = action.enter.IDLE;
   // status.set(v)
   always_ff @(posedge clk or negedge rst_n) begin : ff_status
     if (!rst_n) begin
       status <= 32'h00000000;
-    end else if (action.enter_WR_REQ) begin
+    end else if (action.enter.WR_REQ) begin
       status <= reg_rsp_data;
     end
   end
@@ -2939,10 +3364,39 @@ package reg_mgr_reg_pkg;
   } reg_mgr_reg_state_e;
 
   typedef struct packed {
-    logic enter_LOAD;
-    logic enter_RUN_WAIT;
-    logic enter_DONE;
+    logic IDLE;
+    logic LOAD;
+    logic RUN_WAIT;
+    logic DONE;
+  } reg_mgr_reg_state_flags_t;
+
+  function automatic reg_mgr_reg_state_flags_t reg_mgr_reg_decode_state(input reg_mgr_reg_state_e value);
+    reg_mgr_reg_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      LOAD: flags.LOAD = 1'b1;
+      RUN_WAIT: flags.RUN_WAIT = 1'b1;
+      DONE: flags.DONE = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    reg_mgr_reg_state_flags_t enter;
+    reg_mgr_reg_state_flags_t leave;
   } reg_mgr_reg_action_t;
+
+  function automatic reg_mgr_reg_action_t reg_mgr_reg_build_action(input reg_mgr_reg_state_e cur, input reg_mgr_reg_state_e nxt, input logic move);
+    reg_mgr_reg_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = reg_mgr_reg_decode_state(nxt);
+      a.leave = reg_mgr_reg_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 // Caller server of reg_access: one call per request (generated, §5.4).
@@ -2969,40 +3423,38 @@ module reg_mgr_reg
   input  logic        rsp_rdy,
   output logic [31:0] rsp_data
 );
-  reg_mgr_reg_state_e  state_val, state_next;
+  reg_mgr_reg_state_e state_val, state_next;
+  logic               arg_we_val, state_move;
+  logic [7:0]         arg_addr_val;
+  logic [31:0]        arg_wdata_val;
+  logic [31:0]        result_val;
+  /* verilator lint_off UNUSEDSIGNAL */
   reg_mgr_reg_action_t action;
-  logic                arg_we_val;
-  logic [7:0]          arg_addr_val;
-  logic [31:0]         arg_wdata_val;
-  logic [31:0]         result_val;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (req_vld) begin
-          state_next        = LOAD;
-          action.enter_LOAD = 1'b1;
+          {state_move, state_next} = {1'b1, LOAD};
         end
       LOAD:
-        begin
-          state_next            = RUN_WAIT;
-          action.enter_RUN_WAIT = 1'b1;
-        end
+        {state_move, state_next} = {1'b1, RUN_WAIT};
       RUN_WAIT:
         if (bus_ack) begin
-          state_next        = DONE;
-          action.enter_DONE = 1'b1;
+          {state_move, state_next} = {1'b1, DONE};
         end
       DONE:
         if (rsp_rdy) begin
-          state_next = IDLE;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = reg_mgr_reg_pkg::reg_mgr_reg_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3013,13 +3465,13 @@ module reg_mgr_reg
   end
 
   // bus_req.pulse()
-  assign bus_req   = action.enter_RUN_WAIT;
+  assign bus_req   = action.enter.RUN_WAIT;
   // bus_we.pulse(we)
-  assign bus_we    = action.enter_RUN_WAIT & arg_we_val;
+  assign bus_we    = action.enter.RUN_WAIT & arg_we_val;
   // bus_addr.pulse(addr)
-  assign bus_addr  = {8{action.enter_RUN_WAIT}} & arg_addr_val;
+  assign bus_addr  = action.enter.RUN_WAIT ? arg_addr_val : 8'h00;
   // bus_wdata.pulse(wdata)
-  assign bus_wdata = {32{action.enter_RUN_WAIT}} & arg_wdata_val;
+  assign bus_wdata = action.enter.RUN_WAIT ? arg_wdata_val : 32'h00000000;
   // req.pop()
   assign req_rdy   = state_val == IDLE;
   // rsp.push(result.val)
@@ -3029,7 +3481,7 @@ module reg_mgr_reg
   always_ff @(posedge clk or negedge rst_n) begin : ff_arg_addr
     if (!rst_n) begin
       arg_addr_val <= 8'h00;
-    end else if (action.enter_LOAD) begin
+    end else if (action.enter.LOAD) begin
       arg_addr_val <= req_addr;
     end
   end
@@ -3037,7 +3489,7 @@ module reg_mgr_reg
   always_ff @(posedge clk or negedge rst_n) begin : ff_arg_wdata
     if (!rst_n) begin
       arg_wdata_val <= 32'h00000000;
-    end else if (action.enter_LOAD) begin
+    end else if (action.enter.LOAD) begin
       arg_wdata_val <= req_wdata;
     end
   end
@@ -3045,7 +3497,7 @@ module reg_mgr_reg
   always_ff @(posedge clk or negedge rst_n) begin : ff_arg_we
     if (!rst_n) begin
       arg_we_val <= 1'b0;
-    end else if (action.enter_LOAD) begin
+    end else if (action.enter.LOAD) begin
       arg_we_val <= req_we;
     end
   end
@@ -3053,7 +3505,7 @@ module reg_mgr_reg
   always_ff @(posedge clk or negedge rst_n) begin : ff_result
     if (!rst_n) begin
       result_val <= 32'h00000000;
-    end else if (action.enter_DONE) begin
+    end else if (action.enter.DONE) begin
       result_val <= bus_rdata;
     end
   end
@@ -3100,9 +3552,9 @@ endmodule
 
 | 动作 | 写法 | 生成 |
 |---|---|---|
-| 脉冲输出 | `cnt_clr.pulse()` | `cnt_clr = enter_S`（条件之前的动作挂 `leave_S`，§3.6） |
-| 多位输出 | `msg.pulse(v)`，`v` 是常量或信号 | `msg = {N{enter_S}} & v`；不在 move 那一拍时为 0（§6.1.1） |
-| DFF 写入 | `dff.set(v)` | `dff.set = enter_S`，`dff.next = v`（§6.5） |
+| 脉冲输出 | `cnt_clr.pulse()` | `cnt_clr = action.enter.S`（条件之前的动作挂 `action.leave.S`，§3.6） |
+| 多位输出 | `msg.pulse(v)`，`v` 是常量或信号 | `msg = action.enter.S ? v : 0`；不在 move 那一拍时为 0（§6.1.1） |
+| DFF 写入 | `dff.set(v)` | `dff.set = action.enter.S`，`dff.next = v`（§6.5） |
 | 电平标志 | `active.set(1)` … `active.set(0)` | DFF，两个 move 分别置位和清零 |
 | channel 收发 | `S: await fifo.push(v)` / `S: r = await fifo.pop()` | 等待状态 S：停在 S 期间 `vld` / `rdy` 为 1，握手那一拍离开（§6.2） |
 
@@ -3140,9 +3592,35 @@ package act_demo_pkg;
   } act_demo_state_e;
 
   typedef struct packed {
-    logic enter_RUN;
-    logic enter_IDLE;
+    logic IDLE;
+    logic RUN;
+  } act_demo_state_flags_t;
+
+  function automatic act_demo_state_flags_t act_demo_decode_state(input act_demo_state_e value);
+    act_demo_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      RUN: flags.RUN = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    act_demo_state_flags_t enter;
+    act_demo_state_flags_t leave;
   } act_demo_action_t;
+
+  function automatic act_demo_action_t act_demo_build_action(input act_demo_state_e cur, input act_demo_state_e nxt, input logic move);
+    act_demo_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = act_demo_decode_state(nxt);
+      a.leave = act_demo_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module act_demo
@@ -3158,27 +3636,29 @@ module act_demo
   output logic cnt_clr,
   output logic active
 );
-  act_demo_state_e  state_val, state_next;
+  act_demo_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   act_demo_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
-          state_next       = RUN;
-          action.enter_RUN = 1'b1;
+          {state_move, state_next} = {1'b1, RUN};
         end
       RUN:
         if (stop) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = act_demo_pkg::act_demo_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3189,15 +3669,15 @@ module act_demo
   end
 
   // cnt_clr.pulse()
-  assign cnt_clr = action.enter_RUN;
+  assign cnt_clr = action.enter.RUN;
   // active.set(1) / active.set(0)
   always_ff @(posedge clk or negedge rst_n) begin : ff_active
     if (!rst_n) begin
       active <= 1'b0;
     end else begin
       unique case (1'b1)
-        action.enter_RUN:  active <= 1'b1;
-        action.enter_IDLE: active <= 1'b0;
+        action.enter.RUN:  active <= 1'b1;
+        action.enter.IDLE: active <= 1'b0;
         default:           ;
       endcase
     end
@@ -3250,9 +3730,35 @@ package msg_fwd_pkg;
   } msg_fwd_state_e;
 
   typedef struct packed {
-    logic enter_FWD;
-    logic enter_IDLE;
+    logic IDLE;
+    logic FWD;
+  } msg_fwd_state_flags_t;
+
+  function automatic msg_fwd_state_flags_t msg_fwd_decode_state(input msg_fwd_state_e value);
+    msg_fwd_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      FWD: flags.FWD = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    msg_fwd_state_flags_t enter;
+    msg_fwd_state_flags_t leave;
   } msg_fwd_action_t;
+
+  function automatic msg_fwd_action_t msg_fwd_build_action(input msg_fwd_state_e cur, input msg_fwd_state_e nxt, input logic move);
+    msg_fwd_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = msg_fwd_decode_state(nxt);
+      a.leave = msg_fwd_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module msg_fwd
@@ -3272,27 +3778,29 @@ module msg_fwd
   output logic       wr_en,
   output logic [7:0] wr_data
 );
-  msg_fwd_state_e  state_val, state_next;
+  msg_fwd_state_e state_val, state_next;
+  logic           state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   msg_fwd_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go & !full) begin
-          state_next       = FWD;
-          action.enter_FWD = 1'b1;
+          {state_move, state_next} = {1'b1, FWD};
         end
       FWD:
         if (rx_vld & !full) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = msg_fwd_pkg::msg_fwd_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3303,13 +3811,14 @@ module msg_fwd
   end
 
   // wr_en.pulse()
-  assign wr_en = action.enter_FWD | action.enter_IDLE;
+  assign wr_en = action.enter.IDLE | action.enter.FWD;
   // wr_data.pulse(0xa5) / wr_data.pulse(rx_err ? 0xee : rx_msg)
   always_comb begin : comb_wr_data
+    wr_data = 8'h00;
     unique case (1'b1)
-      action.enter_FWD:  wr_data = 8'ha5;
-      action.enter_IDLE: wr_data = rx_err ? 8'hee : rx_msg;
-      default:           wr_data = 8'h00;
+      action.enter.FWD:  wr_data = 8'ha5;
+      action.enter.IDLE: wr_data = rx_err ? 8'hee : rx_msg;
+      default:           ;
     endcase
   end
 endmodule
@@ -3317,8 +3826,8 @@ endmodule
 
 | DSL | SV |
 |---|---|
-| `wr_data.pulse(0xa5)` | 字面量按 `wr_data` 的位宽写成 `8'ha5`，是 `action.enter_FWD` 那一行的值 |
-| `wr_data.pulse(rx_err ? 0xee : rx_msg)` | `?:` 原样生成 SV 的 `?:`，是 `action.enter_IDLE` 那一行的值 |
+| `wr_data.pulse(0xa5)` | 字面量按 `wr_data` 的位宽写成 `8'ha5`，是 `action.enter.FWD` 那一行的值 |
+| `wr_data.pulse(rx_err ? 0xee : rx_msg)` | `?:` 原样生成 SV 的 `?:`，是 `action.enter.IDLE` 那一行的值 |
 | 两处写入 | 多位且值不同：`always_comb : comb_wr_data` 里 `unique case (1'b1)`，每个写入值一行，写同一个值的 move 合并成这一行的多个 case 项（move 互斥），`default` 为 0；1 位输出或只有一个值时仍是一条 `assign`（OR，或与 move 相与） |
 
 ### 6.2 push / pop：握手是一个等待状态
@@ -3431,8 +3940,35 @@ package reg_demo_pkg;
   } reg_demo_state_e;
 
   typedef struct packed {
-    logic enter_CHECK;
+    logic IDLE;
+    logic CHECK;
+  } reg_demo_state_flags_t;
+
+  function automatic reg_demo_state_flags_t reg_demo_decode_state(input reg_demo_state_e value);
+    reg_demo_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      CHECK: flags.CHECK = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    reg_demo_state_flags_t enter;
+    reg_demo_state_flags_t leave;
   } reg_demo_action_t;
+
+  function automatic reg_demo_action_t reg_demo_build_action(input reg_demo_state_e cur, input reg_demo_state_e nxt, input logic move);
+    reg_demo_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = reg_demo_decode_state(nxt);
+      a.leave = reg_demo_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module reg_demo
@@ -3448,26 +3984,29 @@ module reg_demo
   output logic [7:0] mode_next,
   input  logic [7:0] mode_val
 );
-  reg_demo_state_e  state_val, state_next;
+  reg_demo_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   reg_demo_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
-          state_next         = CHECK;
-          action.enter_CHECK = 1'b1;
+          {state_move, state_next} = {1'b1, CHECK};
         end
       CHECK:
         if (mode_val == 8'h5a) begin
-          state_next = IDLE;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = reg_demo_pkg::reg_demo_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3478,7 +4017,7 @@ module reg_demo
   end
 
   // mode.set(0x5a)
-  assign mode_set  = action.enter_CHECK;
+  assign mode_set  = action.enter.CHECK;
   assign mode_next = 8'h5a;
 endmodule
 ```
@@ -3488,7 +4027,7 @@ endmodule
 **主状态的语义**仍按 DFF 理解：
 
 ```text
-state.set = enter_A | enter_B | …     // 任意一次 move
+state.set = state_move                // 任意一次 move
 state.next = 目标状态
 ```
 
@@ -3497,8 +4036,8 @@ state.next = 目标状态
 **主状态的生成形式（缺省）**面向 Synopsys / Cadence 综合工具的状态机识别来写：状态寄存器由单个带异步复位的 `always_ff` 驱动，D 输入是一棵叶子只有 enum 常量或旧状态值的 mux 树，次态逻辑里状态值只与常量比较。不考虑 Yosys。生成规则：
 
 1. `always_ff`（块名 `ff_state`）只写 `state_val <= state_next`，带异步复位到入口状态；不写使能。`set = 0` 由 `state_next` 缺省等于 `state_val` 表达。
-2. 次态和控制信号在同一个 `always_comb` 里（**决定**）：所有 `enter_*` / `leave_*` 是 packed struct `action`（类型 `<模块名>_action_t`，与状态类型一起放在 `<模块名>_pkg` 里，成员只含有消费者的信号）。块内先写缺省值 `state_next = state_val;` 和 `action = '0;`，再 `unique case (state_val)`；每个分支 `if (条件) begin state_next = 常量; action.enter_S = 1'b1; end`。离开条件只写一次，次态和 move 不会写出两份可能不一致的条件。**每个 `if` / `else if` / `else` 分支都写 `begin` / `end`**，哪怕里面只有一条赋值（决定）；`case` 分支本身不加。没有任何控制信号时不生成 struct。
-3. `state_val` 只出现在 `case` 和 `state_val == 常量` 里；move 不再单独写成 `(state_val == S) & cond`。
+2. 次态块只写去向（**决定**）：`always_comb : comb_state` 先写缺省值 `{state_move, state_next} = {1'b0, state_val};`，再 `unique case (state_val)`；每个分支 `if (条件) begin {state_move, state_next} = {1'b1, 常量}; end`。离开条件只写一次；只影响动作、不改变去向的分支不进次态块（§3.6）。控制信号是 packed struct `action`（类型 `<模块名>_action_t`，与状态类型、`<模块名>_state_flags_t`、译码函数 `<模块名>_decode_state` 一起放在 `<模块名>_pkg` 里），由一条 `assign action = <模块名>_pkg::<模块名>_build_action(state_val, state_next, state_move);` 构造：有 move 的那一拍，`enter` 是 `state_next` 的译码，`leave` 是 `state_val` 的译码，每个状态一位；`move` / `border` 只含有消费者的成员，由 `enter` / `leave` 相与得到。模块内的 `action` 声明包在 `/* verilator lint_off UNUSEDSIGNAL */` 里（没有动作用到的 `enter` / `leave` 位悬空），导出 `action_o` 时不加。同一个 `Escape` 区域的状态合成一组 `case` 标签，出错条件只判断一次（§3.7）。**每个 `if` / `else if` / `else` 分支都写 `begin` / `end`**，哪怕里面只有一条赋值（决定）；`case` 分支本身不加。没有任何动作、也不导出 `action` 时不生成 `action` 的类型和信号，此时没有 `exportState` 的话 `state_move` 也不生成。
+3. `state_val` 只出现在 `case`（含 `<模块名>_decode_state` 里的 `case`）和 `state_val == 常量` 里；move 不再单独写成 `(state_val == S) & cond`。
 4. `state_val` 是 enum 类型，不做位选。
 5. 状态定义放在该状态机的 package `<模块名>_pkg` 里，类型名缺省是 `<模块名>_state_e`（`@Fsm({ stateType })` 可指定），成员每行一个：`typedef enum logic [W-1:0] { IDLE, SEND_MSG, MSG_SENT } fsm_drive_signal_state_e;`。成员名由状态标签转成大写下划线（`SendMsg` → `SEND_MSG`，§3.5），写了 `statePrefix` 时再加前缀（见下）。W = ⌈log2(状态数)⌉，至少 1。**缺省不写数值**，实际编码由综合器在识别出状态机后决定；`stateEncoding` 可以改成显式的二进制或 one-hot（见下）。enum 成员顺序按源码中状态出现的顺序，入口状态排第一（被调用方是隐式 `IDLE`，§5）。
 
@@ -3515,14 +4054,14 @@ state.next = 目标状态
 
 | 选项 | 取值 | 生成 |
 |---|---|---|
-| `statePrefix` | 大写 SV 标识符字符串，例如 `"LPDDRPHY"` | enum 成员写成 `<前缀>_<状态>`（`LPDDRPHY_IDLE`）。多个状态机的 package 被同一处 `import ...::*` 时用它区分；`enter_*` / `leave_*` 是模块内信号，不加前缀 |
+| `statePrefix` | 大写 SV 标识符字符串，例如 `"LPDDRPHY"` | enum 成员写成 `<前缀>_<状态>`（`LPDDRPHY_IDLE`）。多个状态机的 package 被同一处 `import ...::*` 时用它区分；`action.enter` / `action.leave` 的成员名就是 enum 成员名，带前缀；`action.move` / `action.border` 的成员名用状态名，不加前缀 |
 | `stateEncoding` | 缺省（不写） | enum 不写数值，交给综合器（上面第 5 条） |
 | | `"binary"` | 按声明顺序写出 `IDLE = 2'd0, ...`，W = ⌈log2(状态数)⌉ |
 | | `"onehot"` | 写出 one-hot 数值 `IDLE = 3'b001, ...`，W = 状态数 |
 | `exportState` | `true` | 模块多出输出口 `state_set_o` / `state_next_o` / `state_val_o`，类型是该状态机的状态类型（DFF 接口形状，三个都是输出），端口组标题为 `// exportState` |
-| `exportAction` | `true` | 模块多出输出口 `action_o`，类型是 `<模块名>_action_t`（`assign action_o = action;`），端口组标题为 `// exportAction`。导出后 struct 里一定有每个有入边的状态的 `enter_<S>`，即使模块内部没有用到（与 `exportState` 相同），外部按状态名取 `action_o.enter_<S>` 不会因为改动 DSL 动作而消失；`leave_*` / `<A>_to_<B>` / `keep_*` 只在内部用到时存在，外部不要依赖。`wrap` 里它是同宽的 `logic` 向量，成员按 struct 声明顺序从高位排起。缺省不导出 |
+| `exportAction` | `true` | 模块多出输出口 `action_o`，类型是 `<模块名>_action_t`（`assign action_o = action;`），端口组标题为 `// exportAction`。`enter` / `leave` 对每个状态都有一位，外部按状态名取 `action_o.enter.<S>` / `action_o.leave.<S>` 不会因为改动 DSL 动作而消失；`move`（`<A>_to_<B>` / `keep_<S>`）和 `border` 的成员只在内部动作用到时存在，外部不要依赖。`wrap` 里它是同宽的 `logic` 向量，成员按 struct 声明顺序从高位排起。缺省不导出 |
 | `stateType` | SV 类型名字符串 | 状态 enum 的类型名，缺省 `<模块名>_state_e`；它与成员一起放在状态机的 package 里（见 `pkg`） |
-| `pkg` | `@SvEnum` package 名字符串 | 状态 enum 和 `<模块名>_action_t` 放进这个 package，不生成 `<模块名>_pkg`，模块改为 `import <pkg>::*`。缺省（不写）时仍是同一个 `.sv` 里的 `<模块名>_pkg`。这个 package 必须由本文件或它 import 的文件用 `@SvEnum` 声明；类型写在那个文件的 package 里，排在 `@SvEnum` 之后，每台状态机前有一行 `// <模块名>: state enum and action struct`。package 里的名字（枚举成员、类型名）重名时报错，所以几台状态机共用一个 package 时各写一个 `statePrefix`。`plugin fsm run --only <id>` 仍编译全部源，并重写被它写入类型的那个文件 |
+| `pkg` | `@SvEnum` package 名字符串 | 状态 enum、`<模块名>_state_flags_t`、译码函数 `<模块名>_decode_state`、`<模块名>_action_t` 和 `<模块名>_build_action` 放进这个 package，不生成 `<模块名>_pkg`，模块改为 `import <pkg>::*`。缺省（不写）时仍是同一个 `.sv` 里的 `<模块名>_pkg`。这个 package 必须由本文件或它 import 的文件用 `@SvEnum` 声明；类型写在那个文件的 package 里，排在 `@SvEnum` 之后，每台状态机前有一行 `// <模块名>: state enum and action struct`。package 里的名字（枚举成员、类型名）重名时报错，所以几台状态机共用一个 package 时各写一个 `statePrefix`。`plugin fsm run --only <id>` 仍编译全部源，并重写被它写入类型的那个文件 |
 | `stateValues` | enum 成员名 → 数值 | 逐个写出数值，位宽同 `"binary"`。必须列全全部状态、互不相同、放得进 W 位，与 `stateEncoding` 互斥，由检查器检查 |
 | `wrap` | `true` 或模块名字符串 | 多生成一个封装模块（`true` 时名为 `<模块名>_wrap`）：端口名、方向、顺序和分组与原模块相同，`@SvEnum` 类型和状态类型的端口都改成同宽的 `logic [W-1:0]`；内部只例化原模块（`u_<模块名>`），enum 输入用 `pkg::name'(x)` 转回枚举，输出直接连。给只认 `logic` 端口的工具（目前的连线器）用，原模块不变，EDA 照旧从原模块识别状态机。封装模块名与组里其他模块重名时报错 |
 
@@ -3562,10 +4101,37 @@ package phy_init_pkg;
   } phy_init_state_e;
 
   typedef struct packed {
-    logic enter_CALIB;
-    logic enter_READY;
-    logic enter_IDLE;
+    logic LPDDRPHY_IDLE;
+    logic LPDDRPHY_CALIB;
+    logic LPDDRPHY_READY;
+  } phy_init_state_flags_t;
+
+  function automatic phy_init_state_flags_t phy_init_decode_state(input phy_init_state_e value);
+    phy_init_state_flags_t flags;
+    flags = '0;
+    case (value)
+      LPDDRPHY_IDLE: flags.LPDDRPHY_IDLE = 1'b1;
+      LPDDRPHY_CALIB: flags.LPDDRPHY_CALIB = 1'b1;
+      LPDDRPHY_READY: flags.LPDDRPHY_READY = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    phy_init_state_flags_t enter;
+    phy_init_state_flags_t leave;
   } phy_init_action_t;
+
+  function automatic phy_init_action_t phy_init_build_action(input phy_init_state_e cur, input phy_init_state_e nxt, input logic move);
+    phy_init_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = phy_init_decode_state(nxt);
+      a.leave = phy_init_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module phy_init
@@ -3581,32 +4147,33 @@ module phy_init
   input  logic cal_done,
   output logic cal_req
 );
-  phy_init_state_e  state_val, state_next;
+  phy_init_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   phy_init_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       LPDDRPHY_IDLE:
         if (start) begin
-          state_next         = LPDDRPHY_CALIB;
-          action.enter_CALIB = 1'b1;
+          {state_move, state_next} = {1'b1, LPDDRPHY_CALIB};
         end
       LPDDRPHY_CALIB:
         if (cal_done) begin
-          state_next         = LPDDRPHY_READY;
-          action.enter_READY = 1'b1;
+          {state_move, state_next} = {1'b1, LPDDRPHY_READY};
         end
       LPDDRPHY_READY:
         if (!start) begin
-          state_next        = LPDDRPHY_IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, LPDDRPHY_IDLE};
         end
       default:
         state_next = LPDDRPHY_IDLE;
     endcase
   end
+
+  assign action = phy_init_pkg::phy_init_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3622,14 +4189,14 @@ module phy_init
       ready <= 1'b0;
     end else begin
       unique case (1'b1)
-        action.enter_READY: ready <= 1'b1;
-        action.enter_IDLE:  ready <= 1'b0;
-        default:            ;
+        action.enter.LPDDRPHY_READY: ready <= 1'b1;
+        action.enter.LPDDRPHY_IDLE:  ready <= 1'b0;
+        default:                     ;
       endcase
     end
   end
   // cal_req.pulse()
-  assign cal_req = action.enter_CALIB;
+  assign cal_req = action.enter.LPDDRPHY_CALIB;
 endmodule
 ```
 
@@ -3641,12 +4208,12 @@ endmodule
 导出口直接接状态寄存器与次态，不再另做选择逻辑：
 
 ```text
-state_set_o  = |action         有 move 的那一拍为 1（每个有入边的状态都有 enter_<S> 成员）
+state_set_o  = state_move      有 move 的那一拍为 1（含回到同一状态的 move）
 state_next_o = state_next
 state_val_o  = state_val
 ```
 
-- 每个 `leave_*` 都伴随一次 move，所以 `|action` 与「所有 move 之或」相同。
+- `state_move` 由次态块直接写出，`action` 的 `enter` / `leave` 也从它译出：有 move 的那一拍恰有一个 `enter` 位和一个 `leave` 位为 1。
 - 不用的导出口悬空即可。
 - 导出口上的值是 enum 成员值；综合器把内部状态改成 one-hot 时，工具按 enum 维护导出口的值（[INFERENCE] 依 Synopsys / Cadence 的 FSM 抽取行为，未实测）。
 - 用途：`state_val_o` 接 wishbone-regfile 的 RO 字段（`ro_<field>` 输入）上报当前状态，RO 字段位宽等于 W；`state_set_o` 是状态变化事件，可接计数器、中断或调试 trace。
@@ -3684,10 +4251,37 @@ package phy_mon_pkg;
   } phy_mon_state_e;
 
   typedef struct packed {
-    logic enter_CALIB;
-    logic enter_READY;
-    logic enter_IDLE;
+    logic IDLE;
+    logic CALIB;
+    logic READY;
+  } phy_mon_state_flags_t;
+
+  function automatic phy_mon_state_flags_t phy_mon_decode_state(input phy_mon_state_e value);
+    phy_mon_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      CALIB: flags.CALIB = 1'b1;
+      READY: flags.READY = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    phy_mon_state_flags_t enter;
+    phy_mon_state_flags_t leave;
   } phy_mon_action_t;
+
+  function automatic phy_mon_action_t phy_mon_build_action(input phy_mon_state_e cur, input phy_mon_state_e nxt, input logic move);
+    phy_mon_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = phy_mon_decode_state(nxt);
+      a.leave = phy_mon_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 module phy_mon
@@ -3706,32 +4300,33 @@ module phy_mon
   output phy_mon_state_e state_next_o,
   output phy_mon_state_e state_val_o
 );
-  phy_mon_state_e  state_val, state_next;
+  phy_mon_state_e state_val, state_next;
+  logic           state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   phy_mon_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (start) begin
-          state_next         = CALIB;
-          action.enter_CALIB = 1'b1;
+          {state_move, state_next} = {1'b1, CALIB};
         end
       CALIB:
         if (cal_done) begin
-          state_next         = READY;
-          action.enter_READY = 1'b1;
+          {state_move, state_next} = {1'b1, READY};
         end
       READY:
         if (!start) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = phy_mon_pkg::phy_mon_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3742,10 +4337,10 @@ module phy_mon
   end
 
   // cal_req.pulse()
-  assign cal_req = action.enter_CALIB;
+  assign cal_req = action.enter.CALIB;
 
   // exportState
-  assign state_set_o  = |action;
+  assign state_set_o  = state_move;
   assign state_next_o = state_next;
   assign state_val_o  = state_val;
 endmodule
@@ -3754,22 +4349,22 @@ endmodule
 | DSL | SV |
 |---|---|
 | `stateValues` | enum 成员的显式数值；`CALIB` 是 2，`READY` 是 3，增删别的状态也不变 |
-| `exportState: true` | 三个导出口与末尾三条 `assign`；每个有入边的状态都有 `action.enter_<S>`，即使没有动作用它（这里的 `enter_READY`、`enter_IDLE`），`state_set_o = \|action` 才覆盖所有 move |
-| `state_set_o` | 所有 `enter_<S>` 之或，包括回到同一状态的 move |
+| `exportState: true` | 三个导出口与末尾三条 `assign`；`state_set_o = state_move` 由次态块直接给出，覆盖所有 move，与有没有动作用到 `action.enter.<S>` 无关（这里的 `action.enter.READY`、`action.enter.IDLE` 没有动作用） |
+| `state_set_o` | `state_move`：任何一次 move 都为 1，包括回到同一状态的 move |
 
 ## 7. 生成 SV 的约定
 
-完整的对照示例在各节里：§2.1（运算与位选）、§2.3（用户函数）、§2.6（接口）、§3.2（顺序、push、join、`exportState`）、§3.6（嵌套循环与 `leave_S`）、§3.6.1（`break` 外层循环）、§3.7（异常区域与陷阱状态）、§3.7.1（软复位）、§3.7.2（多级错误逐级退出）、§4（分支与平铺展开的子状态机）、§5.2（带返回值的子状态机）、§5.3（例化与 channel）、§6.1（脉冲与 DFF 输出）、§6.5（`Dff(N)` 端口）、§7.1（文件头与业务注释）。其中完整模块都过了 Verilator 5.050 `--lint-only -Wall -Wno-DECLFILENAME`（实测）。本节只列它们共同遵守的约定。
+完整的对照示例在各节里：§2.1（运算与位选）、§2.3（用户函数）、§2.6（接口）、§3.2（顺序、push、join、`exportState`）、§3.6（嵌套循环与 `action.leave.S`）、§3.6.1（`break` 外层循环）、§3.7（异常区域与陷阱状态）、§3.7.1（软复位）、§3.7.2（多级错误逐级退出）、§4（分支与平铺展开的子状态机）、§5.2（带返回值的子状态机）、§5.3（例化与 channel）、§6.1（脉冲与 DFF 输出）、§6.5（`Dff(N)` 端口）、§7.1（文件头与业务注释）。其中完整模块都过了 Verilator 5.050 `--lint-only -Wall -Wno-DECLFILENAME`（实测）。本节只列它们共同遵守的约定。
 
 | DSL | SV |
 |---|---|
 | `@FsmGroup class G` | 一个 `.sv` 文件（`G.sv`，或 `@FsmGroup({ file })` 指定的名字），内含组里每个状态机的 `package <方法名>_pkg` + `module <方法名>` |
 | `@Fsm` 方法 `m` | `package m_pkg`（状态 enum）+ `module m`；子状态机不生成模块（§5） |
 | 状态标签 `S:` | 状态类型 `<模块名>_state_e`（或 `stateType`）的成员，标签转大写下划线（§3.5），可加 `statePrefix`；缺省不写数值，`stateEncoding` 可选二进制或 one-hot（§6.5） |
-| 进入 `S` 的 move | `action.enter_S`（`<模块名>_action_t` 的成员），只在有消费者时生成（§4） |
+| 进入 `S` 的 move | `action.enter.S`（`<模块名>_action_t` 的 `enter` 成员，每个状态一位，§3.6） |
 | 解构参数里的端口 | 同名端口；`PushPort(N)` 展开为 `<name>_vld` 出 / `<name>_rdy` 入 / `<name>_data` 出，`PopPort(N)` 方向相反；`Dff(N)` 是输出口 `<name>`（由 `ff_<name>` 直接驱动）；`Dff(N, { external: true })` 展开为 `<name>_set` / `<name>_next` / `<name>_val`；接口 `new C(...)` 展开为 `<name>_<字段>` |
 | 端口参数里独占一行的 `//` 注释 | SV 端口表里同位置的分组标题；生成器另加 `// clock and reset`（§2.2） |
-| 条件之前的动作 | `action.leave_S`，只在有消费者时生成（§3.6） |
+| 条件之前的动作 | `action.leave.S`（`leave` 成员，每个状态一位，§3.6） |
 | 用户函数调用 | `fn_<函数名>_<序号> = pkg::fn(...)`，相同调用共用一根线（§2.3） |
 | 时钟、复位 | 生成器加上 `clk` / `rst_n`（`negedge` 异步低有效） |
 | 主状态 | 本模块内的 `state_val` / `state_next`，一个 `always_comb` + 一个 `always_ff`（§6.5） |
@@ -3779,9 +4374,9 @@ endmodule
 | `const c = Chan(N \| {...})` / push / pop 状态 | `logic c_vld, c_rdy;` 加每个消息字段一根 `c_<字段>`；`c_vld = state_val == S`（几个状态时取或），字段按状态取不同值时与 `vld` 一起在 `comb_<端口>` 的 `case (state_val)` 里（§6.2） |
 | `const reg = Caller(this.sub, {...})` | 模块 `<方法>_reg`（与调用方同文件）、实例 `u_reg`、channel `reg_req_*` / `reg_rsp_*`；调用点状态 `<L>_REQ` / `<L>_RSP`（§5.4） |
 | `if` / `else` 分支 | 每个分支都写 `begin` / `end`（§6.5 第 2 条） |
-| 异常区域 `try { Escape(c) }` | 区域内每个状态分支最前面的 `if (c)`，外层在前（§3.7） |
+| 异常区域 `try { Escape(c) }` | 区域内的状态在 `comb_state` 里合成一组 `case` 标签，`if (c)` 只写一次，外层在前；`else` 里嵌套 `unique case (state_val)`（§3.7） |
 
-- 次态、move 与 leave 由同一个 `always_comb` 的同一个分支写出（§6.5 第 2 条），离开条件只出现一次。
+- 次态与 `state_move` 由同一个 `always_comb` 的同一个分支写出，`action` 从它们译出（§6.5 第 2 条），离开条件只出现一次。
 - 生成器自己写的注释用英文（仓库约束）；作者的业务注释原样搬运（§7.1）。
 
 ### 7.1 文件头与业务注释
@@ -3800,9 +4395,35 @@ package act_demo_pkg;
   } act_demo_state_e;
 
   typedef struct packed {
-    logic enter_RUN;
-    logic enter_IDLE;
+    logic IDLE;
+    logic RUN;
+  } act_demo_state_flags_t;
+
+  function automatic act_demo_state_flags_t act_demo_decode_state(input act_demo_state_e value);
+    act_demo_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      RUN: flags.RUN = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    act_demo_state_flags_t enter;
+    act_demo_state_flags_t leave;
   } act_demo_action_t;
+
+  function automatic act_demo_action_t act_demo_build_action(input act_demo_state_e cur, input act_demo_state_e nxt, input logic move);
+    act_demo_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = act_demo_decode_state(nxt);
+      a.leave = act_demo_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 // Counter control.
@@ -3820,27 +4441,29 @@ module act_demo
   output logic cnt_clr,
   output logic active
 );
-  act_demo_state_e  state_val, state_next;
+  act_demo_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   act_demo_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
-          state_next       = RUN;
-          action.enter_RUN = 1'b1;
+          {state_move, state_next} = {1'b1, RUN};
         end
       RUN:
         if (stop) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = act_demo_pkg::act_demo_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3851,15 +4474,15 @@ module act_demo
   end
 
   // cnt_clr.pulse()
-  assign cnt_clr = action.enter_RUN;
+  assign cnt_clr = action.enter.RUN;
   // active.set(1) / active.set(0)
   always_ff @(posedge clk or negedge rst_n) begin : ff_active
     if (!rst_n) begin
       active <= 1'b0;
     end else begin
       unique case (1'b1)
-        action.enter_RUN:  active <= 1'b1;
-        action.enter_IDLE: active <= 1'b0;
+        action.enter.RUN:  active <= 1'b1;
+        action.enter.IDLE: active <= 1'b0;
         default:           ;
       endcase
     end
@@ -3928,9 +4551,35 @@ package act_demo_pkg;
   } act_demo_state_e;
 
   typedef struct packed {
-    logic enter_RUN;
-    logic enter_IDLE;
+    logic IDLE;
+    logic RUN;
+  } act_demo_state_flags_t;
+
+  function automatic act_demo_state_flags_t act_demo_decode_state(input act_demo_state_e value);
+    act_demo_state_flags_t flags;
+    flags = '0;
+    case (value)
+      IDLE: flags.IDLE = 1'b1;
+      RUN: flags.RUN = 1'b1;
+      default: ;
+    endcase
+    return flags;
+  endfunction
+
+  typedef struct packed {
+    act_demo_state_flags_t enter;
+    act_demo_state_flags_t leave;
   } act_demo_action_t;
+
+  function automatic act_demo_action_t act_demo_build_action(input act_demo_state_e cur, input act_demo_state_e nxt, input logic move);
+    act_demo_action_t a;
+    a = '0;
+    if (move) begin
+      a.enter = act_demo_decode_state(nxt);
+      a.leave = act_demo_decode_state(cur);
+    end
+    return a;
+  endfunction
 endpackage
 
 // Counter control.
@@ -3948,27 +4597,29 @@ module act_demo
   output logic cnt_clr,
   output logic active
 );
-  act_demo_state_e  state_val, state_next;
+  act_demo_state_e state_val, state_next;
+  logic            state_move;
+  /* verilator lint_off UNUSEDSIGNAL */
   act_demo_action_t action;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin : comb_state
-    state_next = state_val;
-    action     = '0;
+    {state_move, state_next} = {1'b0, state_val};
     unique case (state_val)
       IDLE:
         if (go) begin
-          state_next       = RUN;
-          action.enter_RUN = 1'b1;
+          {state_move, state_next} = {1'b1, RUN};
         end
       RUN:
         if (stop) begin
-          state_next        = IDLE;
-          action.enter_IDLE = 1'b1;
+          {state_move, state_next} = {1'b1, IDLE};
         end
       default:
         state_next = IDLE;
     endcase
   end
+
+  assign action = act_demo_pkg::act_demo_build_action(state_val, state_next, state_move);
 
   always_ff @(posedge clk or negedge rst_n) begin : ff_state
     if (!rst_n) begin
@@ -3979,15 +4630,15 @@ module act_demo
   end
 
   // cnt_clr.pulse()
-  assign cnt_clr = action.enter_RUN;
+  assign cnt_clr = action.enter.RUN;
   // active.set(1) / active.set(0)
   always_ff @(posedge clk or negedge rst_n) begin : ff_active
     if (!rst_n) begin
       active <= 1'b0;
     end else begin
       unique case (1'b1)
-        action.enter_RUN:  active <= 1'b1;
-        action.enter_IDLE: active <= 1'b0;
+        action.enter.RUN:  active <= 1'b1;
+        action.enter.IDLE: active <= 1'b0;
         default:           ;
       endcase
     end

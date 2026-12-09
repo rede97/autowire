@@ -1,18 +1,20 @@
 // Fsm → SystemVerilog (§6.5, §7). One file per @FsmGroup: per state machine a
-// package with the state enum and a module with one always_comb (next state,
-// moves, leaves), one always_ff for the state register and one per Dff. Every
-// always block is named: comb_<x> / ff_<x>.
+// package with the state enum, state flags, decoder and normalized action struct,
+// and a module with one always_comb (next state and state_move), one always_ff
+// for the state register and one per Dff. Every always block is named: comb_<x> / ff_<x>.
 
 import { lit, svText, valName } from "./expr.ts";
 import type {
 	Action,
-	DffReg,
+	BorderDef,
+	DriveRef,
 	EnumType,
 	Fsm,
 	HsPort,
-	Signal,
 	State,
 	Sv,
+	TargetRow,
+	TintTree,
 	Tree,
 	Ty,
 } from "./model.ts";
@@ -34,6 +36,7 @@ const asg = (lhs: string, rhs: string): St => ({ k: "asg", lhs, rhs });
 function printSts(sts: St[], ind: string, out: string[]) {
 	let run: { lhs: string; rhs: string }[] = [];
 	const flush = () => {
+		if (run.length === 0) return;
 		const w = Math.max(...run.map((a) => a.lhs.length));
 		for (const a of run) out.push(`${ind}${a.lhs.padEnd(w)} = ${a.rhs};`);
 		run = [];
@@ -66,8 +69,13 @@ const range = (w: number) => (w === 1 ? "" : `[${w - 1}:0]`);
 const ors = (sigs: string[]) => [...new Set(sigs)].join(" | ");
 const paren = (s: string) => (/[ ]/.test(s) ? `(${s})` : s);
 
-/** The control signals live in one packed struct, `action` (§4). */
-const act = (s: Signal) => `action.${s.name}`;
+/** Normalized action reference (§3.6). */
+function driveText(d: DriveRef): string {
+	if (d.k === "enter") return `action.enter.${d.state.member}`;
+	if (d.k === "leave") return `action.leave.${d.state.member}`;
+	if (d.k === "border") return `action.border.${d.border.name}`;
+	return `action.move.${d.move.name}`;
+}
 
 /** `if (a | b | c) begin`, one OR term per line when the line would pass 100 columns. */
 function ifHead(head: string, cond: string, out: string[]) {
@@ -112,192 +120,270 @@ function constOf(t: Ty, v: bigint): string {
 	return m ? `${t.enum.pkg}::${m.sv}` : castTo(t, svText(lit(t.width, v)));
 }
 
-/** Next state and the control signals; `order` lists the struct members. */
-function nextState(f: Fsm): { lines: string[]; order: string[] } {
-	const order: string[] = [];
-	const note = (s: Signal) => {
-		if (!order.includes(s.name)) order.push(s.name);
-		return asg(act(s), "1'b1");
+/** Project actions away before reducing identical state decisions. Shared Escape
+ *  regions are hoisted via nested multi-label `unique case (state_val)` blocks so
+ *  each escape check is written once per region instead of once per state. */
+function nextState(f: Fsm, needMove: boolean): string[] {
+	type Decision =
+		| { id: number; k: "leaf"; state: State }
+		| { id: number; k: "if"; cond: Sv; yes: Decision; no: Decision };
+	const leaves = new Map<State, Decision>();
+	const branches = new Map<string, Decision>();
+	const project = (t: Tree): Decision => {
+		if (t.k === "leaf") {
+			let d = leaves.get(t.edge.to);
+			if (!d) {
+				d = { id: leaves.size + branches.size, k: "leaf", state: t.edge.to };
+				leaves.set(t.edge.to, d);
+			}
+			return d;
+		}
+		const yes = project(t.yes);
+		const no = project(t.no);
+		if (yes === no) return yes;
+		const key = `${svText(t.cond)}:${yes.id}:${no.id}`;
+		let d = branches.get(key);
+		if (!d) {
+			d = { id: leaves.size + branches.size, k: "if", cond: t.cond, yes, no };
+			branches.set(key, d);
+		}
+		return d;
 	};
-	const tree = (t: Tree): St[] => {
-		if (t.k === "leaf")
-			return [
-				asg("state_next", t.edge.to.member),
-				...(f.onEdge.get(t.edge) ?? []).map(note),
-			];
-		const yes = { cond: svText(t.cond), body: tree(t.yes) };
-		const no = tree(t.no);
+	const emitDecision = (d: Decision): St[] => {
+		if (d.k === "leaf")
+			return needMove
+				? [asg("{state_move, state_next}", `{1'b1, ${d.state.member}}`)]
+				: [asg("state_next", d.state.member)];
+		const yes = { cond: svText(d.cond), body: emitDecision(d.yes) };
+		const no = emitDecision(d.no);
 		const only = no.length === 1 ? no[0] : undefined;
 		const tail = only?.k === "if" ? only.arms : [{ cond: null, body: no }];
 		return [{ k: "if", arms: [yes, ...tail] }];
 	};
-	const items: string[] = [];
-	for (const s of f.states) {
+
+	const emitSingle = (s: State, depth: number, ind: string, out: string[]) => {
 		const exit = f.exits.get(s);
-		const lv = f.leave.get(s);
-		// leave_S is high on every way out of S, escapes included (§3.7).
-		const leaving = (t: Tree): St[] => [...(lv ? [note(lv)] : []), ...tree(t)];
 		const arms: { cond: string | null; body: St[] }[] = (
-			exit?.escapes ?? []
-		).map((e) => ({ cond: svText(e.cond), body: leaving(e.tree) }));
+			exit?.escapes.slice(depth) ?? []
+		).map((e) => ({
+			cond: svText(e.cond),
+			body: emitDecision(project(e.tree)),
+		}));
 		let body: St[];
 		if (!exit?.tree)
 			body =
 				arms.length > 0 ? [{ k: "if", arms }] : [asg("state_next", s.member)];
 		else {
-			const inner = leaving(exit.tree);
+			const inner = emitDecision(project(exit.tree));
 			if (typeof s.cond !== "boolean")
 				arms.push({ cond: svText(s.cond), body: inner });
 			else if (arms.length > 0) arms.push({ cond: null, body: inner });
 			body = arms.length > 0 ? [{ k: "if", arms }] : inner;
 		}
-		items.push(`      ${s.member}:`);
-		if (body.length === 1) printSts(body, "        ", items);
-		else {
-			items.push("        begin");
-			printSts(body, "          ", items);
-			items.push("        end");
+		out.push(`${ind}${s.member}:`);
+		printSts(body, `${ind}  `, out);
+	};
+
+	/** Group states sharing the same escape at `depth` (same cond and projected decision)
+	 *  when >= 2 states share it; emit nested `unique case (state_val)` for the group. */
+	const emitGroup = (
+		group: State[],
+		depth: number,
+		ind: string,
+		isTop: boolean,
+		out: string[],
+	) => {
+		out.push(`${ind}unique case (state_val)`);
+		const sigOf = (
+			s: State,
+		): { sig: string; cond: Sv; dec: Decision } | null => {
+			const e = f.exits.get(s)?.escapes[depth];
+			if (!e) return null;
+			const dec = project(e.tree);
+			return { sig: `${svText(e.cond)} => ${dec.id}`, cond: e.cond, dec };
+		};
+		// Count occurrences per escape signature at this depth.
+		const buckets = new Map<
+			string,
+			{ cond: Sv; dec: Decision; states: State[] }
+		>();
+		for (const s of group) {
+			const info = sigOf(s);
+			if (!info) continue;
+			let b = buckets.get(info.sig);
+			if (!b) {
+				b = { cond: info.cond, dec: info.dec, states: [] };
+				buckets.set(info.sig, b);
+			}
+			b.states.push(s);
 		}
-	}
-	const out = ["  always_comb begin : comb_state"];
-	printSts(
-		[
-			asg("state_next", "state_val"),
-			...(order.length > 0 ? [asg("action", "'0")] : []),
-		],
-		"    ",
-		out,
-	);
-	out.push("    unique case (state_val)", ...items, "      default:");
-	out.push(`        state_next = ${f.entry.member};`, "    endcase", "  end");
-	return { lines: out, order };
-}
-
-const siteSig = (f: Fsm, a: Action) => ors((f.drive.get(a) ?? []).map(act));
-
-/** Written with two or more different values: a Dff at any width, an Output only when
- *  wider than 1 bit or an enum (a 1-bit pulse stays an OR). */
-const caseSelect = (ty: Ty, sites: Action[], keepZero: boolean, dff = false) =>
-	(dff || ty.width > 1 || ty.enum !== undefined) &&
-	new Set(
-		sites
-			.filter((a) => keepZero || a.value.value !== 0n)
-			.map((a) => svText(a.value.sv)),
-	).size > 1;
-
-/** `unique case (1'b1)` over the sites' control signals (exclusive: one move per cycle);
- *  `dflt` null leaves the target unchanged. Long item lists go one signal per line; a
- *  row of several statements is a `begin` / `end` block. */
-function siteCase(
-	f: Fsm,
-	sites: Action[],
-	keepZero: boolean,
-	stmt: (v: string) => string[],
-	dflt: string | null,
-	ind: string,
-): string[] {
-	// Moves that write the same value share one row (items in first-write order).
-	const byValue = new Map<string, string[]>();
-	for (const a of sites) {
-		if (!keepZero && a.value.value === 0n) continue;
-		const v = svText(a.value.sv);
-		const items = byValue.get(v) ?? [];
-		for (const s of (f.drive.get(a) ?? []).map(act))
-			if (!items.includes(s)) items.push(s);
-		byValue.set(v, items);
-	}
-	const rows = [...byValue].map(([v, items]): [string[], string[]] => [
-		items,
-		stmt(v),
-	]);
-	// The default row: hold (`;`) or the zero value.
-	rows.push([["default"], [dflt ?? ";"]]);
-	const label = (items: string[]) =>
-		items[0] === "default" ? "default:" : `${items.join(", ")}:`;
-	const tall = rows.some(
-		([items, body]) => label(items).length > 48 || body.length > 1,
-	);
-	const w = Math.max(...rows.map(([items]) => label(items).length));
-	const out = [`${ind}unique case (1'b1)`];
-	for (const [items, body] of rows) {
-		const [one] = body;
-		if (!tall || one === ";") {
-			out.push(
-				`${ind}  ${tall ? label(items) : label(items).padEnd(w)} ${body.join(" ")}`,
-			);
-			continue;
+		const emitted = new Set<string>();
+		for (const s of group) {
+			const info = sigOf(s);
+			const b = info ? buckets.get(info.sig) : undefined;
+			if (info && b && b.states.length >= 2) {
+				if (emitted.has(info.sig)) continue;
+				emitted.add(info.sig);
+				const labels = b.states.map((x) => x.member);
+				const oneLine = `${ind}  ${labels.join(", ")}:`;
+				if (oneLine.length < 100) {
+					out.push(oneLine);
+				} else {
+					for (let i = 0; i < labels.length; i++)
+						out.push(
+							`${ind}  ${labels[i]}${i + 1 < labels.length ? "," : ":"}`,
+						);
+				}
+				out.push(`${ind}    if (${svText(b.cond)}) begin`);
+				printSts(emitDecision(b.dec), `${ind}      `, out);
+				out.push(`${ind}    end else begin`);
+				emitGroup(b.states, depth + 1, `${ind}      `, false, out);
+				out.push(`${ind}    end`);
+				continue;
+			}
+			emitSingle(s, depth, `${ind}  `, out);
 		}
-		const many = body.length > 1;
-		for (const [i, it] of items.entries())
+		if (isTop) {
 			out.push(
-				`${ind}  ${it}${i + 1 < items.length ? "," : many ? ": begin" : ":"}`,
+				`${ind}  default:`,
+				`${ind}    state_next = ${f.entry.member};`,
+				`${ind}endcase`,
 			);
-		for (const l of body) out.push(`${ind}    ${l}`);
-		if (many) out.push(`${ind}  end`);
-	}
-	out.push(`${ind}endcase`);
+		} else {
+			out.push(`${ind}  default: ;`, `${ind}endcase`);
+		}
+	};
+
+	const out = [
+		"  always_comb begin : comb_state",
+		needMove
+			? "    {state_move, state_next} = {1'b0, state_val};"
+			: "    state_next = state_val;",
+	];
+	emitGroup(f.states, 0, "    ", true, out);
+	out.push("  end");
 	return out;
 }
 
-/** `always_comb begin : comb_<lhs>` holding a site case; 0 when no site fires. */
-function combCase(
-	f: Fsm,
-	lhs: string,
-	ty: Ty,
-	sites: Action[],
-	keepZero: boolean,
-	c?: string,
-): string[] {
-	return [
-		...above(c),
-		`  always_comb begin : comb_${lhs}`,
-		...siteCase(
-			f,
-			sites,
-			keepZero,
-			(v) => [`${lhs} = ${v};`],
-			`${lhs} = ${constOf(ty, 0n)};`,
-			"    ",
-		),
-		"  end",
-	];
-}
-
-/** Priority-free and-or select of the written values; 0 when no site fires (§6.1, §6.5). */
-function andOr(f: Fsm, ty: Ty, sites: Action[]): string {
-	const { width } = ty;
-	const ones: string[] = [];
-	const terms: string[] = [];
-	for (const a of sites) {
-		const v = a.value;
-		if (v.value === 0n) continue;
-		if (width === 1 && v.value === 1n) {
-			ones.push(...(f.drive.get(a) ?? []).map(act));
-			continue;
-		}
-		const s = siteSig(f, a);
-		terms.push(
-			width === 1
-				? `${paren(s)} & ${paren(svText(v.sv))}`
-				: `{${width}{${s}}} & ${paren(svText(v.sv))}`,
-		);
+/** Print a tinted write tree as standard SV if / else if / else statements. */
+function printTint(
+	t: TintTree,
+	stmt: (v: string) => string[],
+	ind: string,
+	out: string[],
+) {
+	if (t.k === "none") return;
+	if (t.k === "write") {
+		for (const line of stmt(svText(t.value))) out.push(`${ind}${line}`);
+		return;
 	}
-	const parts = [
-		...(ones.length > 0 ? [ors(ones)] : []),
-		...(ones.length + terms.length > 1 ? terms.map(paren) : terms),
-	];
-	return castTo(
-		ty,
-		parts.length > 0 ? parts.join(" | ") : svText(lit(width, 0n)),
-	);
+	// Flatten else-if chains.
+	const arms: { cond: Sv | null; body: TintTree }[] = [];
+	let cur: TintTree = t;
+	while (cur.k === "if") {
+		arms.push({ cond: cur.cond, body: cur.yes });
+		cur = cur.no;
+	}
+	if (cur.k !== "none") arms.push({ cond: null, body: cur });
+	arms.forEach((a, i) => {
+		const head =
+			i === 0
+				? `if (${svText(a.cond as Sv)})`
+				: a.cond === null
+					? "else"
+					: `else if (${svText(a.cond)})`;
+		const prevNone = i > 0 && arms[i - 1]?.body.k === "none";
+		const prefix = i === 0 ? "" : prevNone ? "" : "end ";
+		if (a.body.k === "none") {
+			out.push(`${ind}${prefix}${head} ;`);
+			return;
+		}
+		out.push(`${ind}${prefix}${head} begin`);
+		printTint(a.body, stmt, `${ind}  `, out);
+		if (i === arms.length - 1) out.push(`${ind}end`);
+	});
 }
 
-/** `next` of a register: the one written value, else the and-or select. */
-function nextExpr(f: Fsm, d: DffReg): string {
-	const first = d.sites[0]?.value;
-	if (first && d.sites.every((a) => svText(a.value.sv) === svText(first.sv)))
-		return svText(first.sv);
-	return andOr(f, d, d.sites);
+/** `unique case (1'b1)` over normalized action rows (mutually exclusive per cycle);
+ *  a single conditional row uses a direct `if (<drives>) begin ... end`. */
+function planCase(
+	rows: TargetRow[],
+	stmt: (v: string) => string[],
+	ind: string,
+): string[] {
+	if (rows.length === 1) {
+		const r = rows[0] as TargetRow;
+		const cond = ors(r.drives.map(driveText));
+		const out: string[] = [];
+		ifHead(`${ind}if (`, cond, out);
+		printTint(r.tint, stmt, `${ind}  `, out);
+		out.push(`${ind}end`);
+		return out;
+	}
+	const items = rows.map((r) => ({
+		labels: r.drives.map(driveText),
+		tint: r.tint,
+	}));
+	const hasCond = items.some((r) => r.tint.k !== "write");
+	const labelStr = (ls: string[]) => `${ls.join(", ")}:`;
+	const tall =
+		hasCond ||
+		items.some(
+			(r) =>
+				r.tint.k === "write" &&
+				(stmt(svText(r.tint.value)).length > 1 ||
+					`${ind}  ${labelStr(r.labels)} ${stmt(svText(r.tint.value))[0]}`
+						.length >= 100),
+		);
+	const out = [`${ind}unique case (1'b1)`];
+	if (!tall) {
+		const lw = Math.max(
+			"default:".length,
+			...items.map((r) => labelStr(r.labels).length),
+		);
+		for (const r of items) {
+			const v = svText((r.tint as TintTree & { k: "write" }).value);
+			out.push(`${ind}  ${labelStr(r.labels).padEnd(lw)} ${stmt(v)[0]}`);
+		}
+		out.push(`${ind}  ${"default:".padEnd(lw)} ;`, `${ind}endcase`);
+		return out;
+	}
+	for (const r of items) {
+		const single =
+			r.labels.length === 1 || `${ind}  ${labelStr(r.labels)}`.length < 100;
+		const firstLine = single
+			? `${ind}  ${labelStr(r.labels)}`
+			: r.labels.map(
+					(x, i) => `${ind}  ${x}${i + 1 < r.labels.length ? "," : ":"}`,
+				);
+		if (r.tint.k === "write") {
+			const lines = stmt(svText(r.tint.value));
+			if (lines.length === 1) {
+				if (Array.isArray(firstLine)) {
+					out.push(...firstLine, `${ind}    ${lines[0]}`);
+				} else {
+					out.push(`${firstLine} ${lines[0]}`);
+				}
+			} else {
+				if (Array.isArray(firstLine)) {
+					out.push(
+						...firstLine.slice(0, -1),
+						`${firstLine[firstLine.length - 1]} begin`,
+					);
+				} else {
+					out.push(`${firstLine} begin`);
+				}
+				for (const l of lines) out.push(`${ind}    ${l}`);
+				out.push(`${ind}  end`);
+			}
+		} else {
+			if (Array.isArray(firstLine)) out.push(...firstLine);
+			else out.push(firstLine);
+			printTint(r.tint, stmt, `${ind}    `, out);
+		}
+	}
+	out.push(`${ind}  default: ;`, `${ind}endcase`);
+	return out;
 }
 
 type Drv =
@@ -320,9 +406,7 @@ function escOf(s: State): string | undefined {
 
 /** One wire per distinct escape gate of the waiting handshakes that is more than a
  *  plain or negated signal, so every vld / rdy line names the gate instead of
- *  repeating the expression. The innermost Escape stands for the gate: the wire is
- *  esc_<name> for `Escape(c, "name")`, else esc_<c> when that c is one signal,
- *  else esc_<n>; a name taken by another gate gets _1, _2, ... (§3.7). */
+ *  repeating the expression (§3.7). */
 function escWires(f: Fsm): Map<string, string> {
 	const m = new Map<string, string>();
 	const taken = new Set<string>();
@@ -351,8 +435,7 @@ function escWires(f: Fsm): Map<string, string> {
 }
 
 /** A push / pop end this module drives from its waiting states (§6.2). An escape
- *  that leaves the state withdraws vld / rdy in that very cycle, so the peer never
- *  completes a handshake the state machine does not take (§3.7). */
+ *  that leaves the state withdraws vld / rdy in that very cycle (§3.7). */
 function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 	if (p.sites.length === 0 || p.byInst) return [];
 	const stay = p.sites.map((s) => {
@@ -368,12 +451,11 @@ function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 		dec.length === 1 ? (dec[0] as string) : dec.map(paren).join(" | ");
 	const c = [...new Set(p.sites.map((s) => s.text))].join(" / ");
 	if (p.k === "pop") return [{ k: "asg", lhs: `${p.name}_rdy`, rhs: held, c }];
-	const fields = p.msg.fields.map((f, j) => {
-		const vals = p.sites.map((s) =>
-			svText((s.values[j] ?? { sv: lit(f.width, 0n) }).sv),
-		);
-		return { f, lhs: `${p.name}_${f.name}`, vals };
-	});
+	const fields = p.msg.fields.map((m, j) => ({
+		m,
+		lhs: `${p.name}_${m.name}`,
+		vals: p.sites.map((s) => svText((s.values[j] as { sv: Sv }).sv)),
+	}));
 	if (fields.every((x) => new Set(x.vals).size === 1))
 		return [
 			{ k: "asg", lhs: `${p.name}_vld`, rhs: held, c },
@@ -381,11 +463,8 @@ function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 				(x): Drv => ({ k: "asg", lhs: x.lhs, rhs: x.vals[0] as string }),
 			),
 		];
-	// The data changes with the waiting state: one case on state_val drives vld and
-	// every field. Plain fields share one concatenation with vld; an enum field is
-	// assigned on its own (a concatenation is untyped bits).
-	const plain = fields.filter((x) => !x.f.enum);
-	const enums = fields.filter((x) => x.f.enum);
+	const plain = fields.filter((x) => !x.m.enum);
+	const enums = fields.filter((x) => x.m.enum);
 	const lhs = [`${p.name}_vld`, ...plain.map((x) => x.lhs)];
 	const cat = (xs: string[]) =>
 		xs.length === 1 ? xs[0] : `{${xs.join(", ")}}`;
@@ -396,19 +475,23 @@ function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 		];
 		return s.length === 1 ? (s[0] as string) : `begin ${s.join(" ")} end`;
 	};
-	const labels = p.sites.map((s) => `${s.state.member}:`);
-	const w = Math.max(8, ...labels.map((l) => l.length));
+	const kw = Math.max(
+		"default:".length,
+		...p.sites.map((s) => s.state.member.length + 1),
+	);
 	return [
 		{
 			k: "raw",
 			lines: [
 				...above(c),
 				`  always_comb begin : comb_${p.name}`,
-				`    ${cat(lhs)} = ${lhs.length === 1 ? "1'b0" : "'0"};`,
-				...enums.map((x) => `    ${x.lhs} = ${constOf(x.f, 0n)};`),
+				`    ${cat(lhs)} = '0;`,
+				...enums.map((x) => `    ${x.lhs} = ${constOf(x.m, 0n)};`),
 				"    case (state_val)",
-				...labels.map((l, i) => `      ${l.padEnd(w)} ${row(i)}`),
-				`      ${"default:".padEnd(w)} ;`,
+				...p.sites.map(
+					(s, i) => `      ${`${s.state.member}:`.padEnd(kw)} ${row(i)}`,
+				),
+				`      ${"default:".padEnd(kw)} ;`,
 				"    endcase",
 				"  end",
 			],
@@ -420,111 +503,112 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 	const items: Drv[] = [];
 	const texts = (sites: Action[]) =>
 		[...new Set(sites.map((a) => a.text))].join(" / ");
-	const set = (sites: Action[]) => ors(sites.map((a) => siteSig(f, a)));
 	const ends = f.chans.flatMap((c) => [c.tx, c.rx]);
 	for (const p of [...f.ports, ...ends, ...f.privateDffs]) {
-		if (p.k === "output" && !p.byInst)
-			items.push(
-				caseSelect(p, p.sites, false)
-					? {
-							k: "raw",
-							lines: combCase(f, p.name, p, p.sites, false, texts(p.sites)),
-						}
-					: {
-							k: "asg",
-							lhs: p.name,
-							rhs: andOr(f, p, p.sites),
-							c: texts(p.sites),
-						},
-			);
-		if (p.k === "push" || p.k === "pop") items.push(...hsDrivers(p, esc));
+		if (p.k === "output" && !p.byInst) {
+			const rows = f.plans.get(p) ?? [];
+			const c = texts(p.sites);
+			if (rows.length === 0) {
+				items.push({ k: "asg", lhs: p.name, rhs: constOf(p, 0n), c });
+			} else if (rows.length === 1 && rows[0]?.tint.k === "write") {
+				const en = ors(rows[0].drives.map(driveText));
+				const val = svText(rows[0].tint.value);
+				const rhs =
+					p.width === 1 && !p.enum && val === "1'b1"
+						? en
+						: p.width === 1 && !p.enum
+							? `${paren(en)} & ${paren(val)}`
+							: `${paren(en)} ? ${val} : ${constOf(p, 0n)}`;
+				items.push({ k: "asg", lhs: p.name, rhs, c });
+			} else {
+				items.push({
+					k: "raw",
+					lines: [
+						...above(c),
+						`  always_comb begin : comb_${p.name}`,
+						`    ${p.name} = ${constOf(p, 0n)};`,
+						...planCase(rows, (v) => [`${p.name} = ${v};`], "    "),
+						"  end",
+					],
+				});
+			}
+			continue;
+		}
+		if (p.k === "push" || p.k === "pop") {
+			items.push(...hsDrivers(p, esc));
+			continue;
+		}
 		if (p.k !== "dff") continue;
+		const rows = f.plans.get(p) ?? [];
+		const c = texts(p.sites);
 		if (p.place === "external") {
-			if (caseSelect(p, p.sites, true, true)) {
-				// One block drives both ports: each move sets the register to its value.
-				const s = `${p.name}_set`;
-				const n = `${p.name}_next`;
+			const s = `${p.name}_set`;
+			const n = `${p.name}_next`;
+			if (rows.length === 1 && rows[0]?.tint.k === "write") {
+				items.push({
+					k: "asg",
+					lhs: s,
+					rhs: ors(rows[0].drives.map(driveText)),
+					c,
+				});
+				items.push({ k: "asg", lhs: n, rhs: svText(rows[0].tint.value) });
+			} else {
 				const w = Math.max(s.length, n.length);
 				items.push({
 					k: "raw",
 					lines: [
-						...above(texts(p.sites)),
+						...above(c),
 						`  always_comb begin : comb_${p.name}`,
 						`    ${s.padEnd(w)} = 1'b0;`,
 						`    ${n.padEnd(w)} = ${constOf(p, 0n)};`,
-						...siteCase(
-							f,
-							p.sites,
-							true,
+						...planCase(
+							rows,
 							(v) => [`${s.padEnd(w)} = 1'b1;`, `${n.padEnd(w)} = ${v};`],
-							null,
 							"    ",
 						),
 						"  end",
 					],
 				});
-				continue;
 			}
-			items.push({
-				k: "asg",
-				lhs: `${p.name}_set`,
-				rhs: set(p.sites),
-				c: texts(p.sites),
-			});
-			items.push({ k: "asg", lhs: `${p.name}_next`, rhs: nextExpr(f, p) });
 			continue;
 		}
 		const q = valName(p);
-		items.push({
-			k: "raw",
-			lines: caseSelect(p, p.sites, true, true)
-				? [
-						...above(texts(p.sites)),
-						`  always_ff @(posedge clk or negedge rst_n) begin : ff_${p.name}`,
-						"    if (!rst_n) begin",
-						`      ${q} <= ${constOf(p, p.reset)};`,
-						"    end else begin",
-						...siteCase(
-							f,
-							p.sites,
-							true,
-							(v) => [`${q} <= ${v};`],
-							null,
-							"      ",
-						),
-						"    end",
-						"  end",
-					]
-				: ffBlock(
-						p.name,
-						q,
-						constOf(p, p.reset),
-						set(p.sites),
-						nextExpr(f, p),
-						texts(p.sites),
-					),
-		});
+		if (rows.length === 1 && rows[0]?.tint.k === "write") {
+			items.push({
+				k: "raw",
+				lines: ffBlock(
+					p.name,
+					q,
+					constOf(p, p.reset),
+					ors(rows[0].drives.map(driveText)),
+					svText(rows[0].tint.value),
+					c,
+				),
+			});
+		} else {
+			items.push({
+				k: "raw",
+				lines: [
+					...above(c),
+					`  always_ff @(posedge clk or negedge rst_n) begin : ff_${p.name}`,
+					"    if (!rst_n) begin",
+					`      ${q} <= ${constOf(p, p.reset)};`,
+					"    end else begin",
+					...planCase(rows, (v) => [`${q} <= ${v};`], "      "),
+					"    end",
+					"  end",
+				],
+			});
+		}
 	}
 	const out: string[] = [];
 	let run: { lhs: string; rhs: string; c?: string }[] = [];
 	const flush = () => {
+		if (run.length === 0) return;
 		const w = Math.max(...run.map((a) => a.lhs.length));
 		for (const a of run) {
 			const head = `  assign ${a.lhs.padEnd(w)} = `;
-			const parts = topOrs(a.rhs);
-			const one = `${head}${a.rhs};`;
-			out.push(...above(a.c));
-			if (parts.length < 2 || one.length < 100) {
-				out.push(one);
-				continue;
-			}
-			// One term per line, `|` under `=`.
-			out.push(`${head}${parts[0]}`);
-			parts.slice(1).forEach((p, i) => {
-				out.push(
-					`${" ".repeat(head.length - 2)}| ${p}${i === parts.length - 2 ? ";" : ""}`,
-				);
-			});
+			out.push(...above(a.c), ...assignLines(head, a.rhs));
 		}
 		run = [];
 	};
@@ -536,6 +620,52 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 		}
 	}
 	flush();
+	return out;
+}
+
+/** Wrap long OR chains without changing grouping or adding control signals. */
+function assignLines(head: string, rhs: string): string[] {
+	const factor = /^\w+ & \(/.exec(rhs)?.[0];
+	const factored = factor !== undefined && rhs.endsWith(")");
+	const parts = topOrs(factored ? rhs.slice(factor.length, -1) : rhs);
+	const one = `${head}${rhs};`;
+	if (parts.length < 2 || one.length < 100) return [one];
+	if (factored)
+		return [
+			`${head}${factor}`,
+			`    ${parts[0]}`,
+			...parts.slice(1).map((p) => `    | ${p}`),
+			"  );",
+		];
+	return [
+		`${head}${parts[0]}`,
+		...parts
+			.slice(1)
+			.map(
+				(p, i) =>
+					`${" ".repeat(head.length - 2)}| ${p}${i === parts.length - 2 ? ";" : ""}`,
+			),
+	];
+}
+
+/** Wrap long comma-separated signal declarations to stay within ~100 columns. */
+function declLines(prefix: string, names: string[]): string[] {
+	const one = `${prefix}${names.join(", ")};`;
+	if (names.length < 2 || one.length < 100) return [one];
+	const pad = " ".repeat(prefix.length);
+	const out: string[] = [];
+	let line = `${prefix}${names[0]}`;
+	for (let i = 1; i < names.length; i++) {
+		const next = names[i] as string;
+		const suffix = i + 1 < names.length ? "," : ";";
+		if (`${line}, ${next}${suffix}`.length >= 100) {
+			out.push(`${line},`);
+			line = `${pad}${next}`;
+		} else {
+			line = `${line}, ${next}`;
+		}
+	}
+	out.push(`${line};`);
 	return out;
 }
 
@@ -557,17 +687,46 @@ function topOrs(s: string): string[] {
 	return out;
 }
 
+/** Build `a.border.<name> = ...;` factoring common targets / sources and wrapping at 100 cols. */
+function borderAssign(b: BorderDef): string[] {
+	const head = `      a.border.${b.name} = `;
+	const isProduct = b.pairs.length === b.sources.length * b.targets.length;
+	if (isProduct && b.targets.length === 1) {
+		const tgt = `a.enter.${b.targets[0]?.member}`;
+		const srcs = b.sources.map((s) => `a.leave.${s.member}`);
+		const one = `${head}${tgt} & (${srcs.join(" | ")});`;
+		if (one.length < 100) return [one];
+		return [
+			`${head}${tgt} & (`,
+			`        ${srcs[0]}`,
+			...srcs.slice(1).map((s) => `        | ${s}`),
+			"      );",
+		];
+	}
+	const terms = b.pairs.map(
+		(p) => `(a.leave.${p.from.member} & a.enter.${p.to.member})`,
+	);
+	const one = `${head}${terms.join(" | ")};`;
+	if (one.length < 100) return [one];
+	return [
+		`${head}${terms[0]}`,
+		...terms
+			.slice(1)
+			.map((t, i) => `        | ${t}${i === terms.length - 2 ? ";" : ""}`),
+	];
+}
+
 /** The state enum type: `@Fsm({ stateType })`, default `<module>_state_e`. */
 export const stateType = (f: Fsm) => f.options.stateType ?? `${f.name}_state_e`;
 
-/** The state enum and action struct of one state machine, for the package `pkg`. */
+/** Declarations that follow a state enum into its local or shared package. */
 export interface PkgPart {
 	pkg: string;
 	/** Module that declares them. */
 	from: string;
-	/** typedef lines, indented for a package body. */
+	/** typedef and function lines, indented for a package body. */
 	types: string[];
-	/** Package-scope names they declare: enum members and type names. */
+	/** All package-scope names declared by this machine. */
 	names: string[];
 }
 
@@ -575,6 +734,12 @@ export interface PkgPart {
 function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	const n = f.name;
 	const st = stateType(f);
+	const flagsType = `${n}_state_flags_t`;
+	const decodeFn = `${n}_decode_state`;
+	const moveType = `${n}_move_t`;
+	const borderType = `${n}_border_t`;
+	const actionType = `${n}_action_t`;
+	const buildFn = `${n}_build_action`;
 	const enc = f.options.stateEncoding;
 	const count = f.states.length;
 	const bits =
@@ -589,31 +754,95 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 					? `${s.member} = ${bits}'b${(1n << BigInt(i)).toString(2).padStart(bits, "0")}`
 					: s.member,
 	);
-	const { lines: comb, order } = nextState(f);
-	const types = [
+
+	let hasConsumer = false;
+	for (const rows of f.plans.values()) if (rows.length > 0) hasConsumer = true;
+	const hasAction = hasConsumer || !!f.options.exportAction;
+	const needMove = hasAction || !!f.options.exportState;
+	const hasMoves = f.moves.length > 0;
+	const hasBorders = f.borders.length > 0;
+	const actionBits = hasAction
+		? count * 2 + f.moves.length + f.borders.length
+		: 0;
+
+	const comb = nextState(f, needMove);
+	const types: string[] = [
 		`  typedef enum logic [${bits - 1}:0] {`,
 		...members.map((m, i) => `    ${m}${i + 1 < members.length ? "," : ""}`),
 		`  } ${st};`,
-		...(order.length > 0
-			? [
-					"",
-					"  typedef struct packed {",
-					...order.map((m) => `    logic ${m};`),
-					`  } ${n}_action_t;`,
-				]
-			: []),
+		"",
+		"  typedef struct packed {",
+		...f.states.map((s) => `    logic ${s.member};`),
+		`  } ${flagsType};`,
+		"",
+		`  function automatic ${flagsType} ${decodeFn}(input ${st} value);`,
+		`    ${flagsType} flags;`,
+		"    flags = '0;",
+		"    case (value)",
+		...f.states.map((s) => `      ${s.member}: flags.${s.member} = 1'b1;`),
+		"      default: ;",
+		"    endcase",
+		"    return flags;",
+		"  endfunction",
 	];
+	const names: string[] = [
+		...f.states.map((s) => s.member),
+		st,
+		flagsType,
+		decodeFn,
+	];
+	if (hasAction) {
+		if (hasMoves) {
+			types.push(
+				"",
+				"  typedef struct packed {",
+				...f.moves.map((mv) => `    logic ${mv.name};`),
+				`  } ${moveType};`,
+			);
+			names.push(moveType);
+		}
+		if (hasBorders) {
+			types.push(
+				"",
+				"  typedef struct packed {",
+				...f.borders.map((b) => `    logic ${b.name};`),
+				`  } ${borderType};`,
+			);
+			names.push(borderType);
+		}
+		const aFields: [string, string][] = [
+			[flagsType, "enter"],
+			[flagsType, "leave"],
+			...(hasMoves ? [[moveType, "move"] as [string, string]] : []),
+			...(hasBorders ? [[borderType, "border"] as [string, string]] : []),
+		];
+		const fw = Math.max(...aFields.map(([t]) => t.length));
+		types.push(
+			"",
+			"  typedef struct packed {",
+			...aFields.map(([t, k]) => `    ${t.padEnd(fw)} ${k};`),
+			`  } ${actionType};`,
+			"",
+			`  function automatic ${actionType} ${buildFn}(input ${st} cur, input ${st} nxt, input logic move);`,
+			`    ${actionType} a;`,
+			"    a = '0;",
+			"    if (move) begin",
+			`      a.enter = ${decodeFn}(nxt);`,
+			`      a.leave = ${decodeFn}(cur);`,
+			...f.moves.map(
+				(mv) =>
+					`      a.move.${mv.name} = a.leave.${mv.from.member} & a.enter.${mv.to.member};`,
+			),
+			...f.borders.flatMap((b) => borderAssign(b)),
+			"    end",
+			"    return a;",
+			"  endfunction",
+		);
+		names.push(actionType, buildFn);
+	}
+
 	const pkg = f.options.pkg?.name ?? `${n}_pkg`;
-	const part: PkgPart = {
-		pkg,
-		from: n,
-		types,
-		names: [
-			...f.states.map((s) => s.member),
-			st,
-			...(order.length > 0 ? [`${n}_action_t`] : []),
-		],
-	};
+	const part: PkgPart = { pkg, from: n, types, names };
 	const out = [
 		...f.comment.map((l) => (l === "" ? "//" : `// ${l}`)),
 		`module ${n}`,
@@ -625,7 +854,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		t === "state"
 			? st
 			: t === "action"
-				? `${n}_action_t`
+				? actionType
 				: t.enum
 					? enumText(t.enum)
 					: `logic${rw > 0 ? ` ${range(t.width).padEnd(rw)}` : ""}`,
@@ -644,15 +873,23 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	const narrow = [
 		...data.filter(([t]) => t.width === 1 && !t.enum).map(([, name]) => name),
 		...esc.values(),
+		...(needMove ? ["state_move"] : []),
 	];
-	const decls: [string, string][] = [[st, "state_val, state_next"]];
-	if (order.length > 0) decls.push([`${n}_action_t`, "action"]);
-	if (narrow.length > 0) decls.push(["logic", narrow.join(", ")]);
+	const decls: [string, string[]][] = [[st, ["state_val", "state_next"]]];
+	if (narrow.length > 0) decls.push(["logic", narrow]);
 	for (const [t, name] of data)
-		if (t.enum) decls.push([enumText(t.enum), name]);
-		else if (t.width > 1) decls.push([`logic ${range(t.width)}`, name]);
+		if (t.enum) decls.push([enumText(t.enum), [name]]);
+		else if (t.width > 1) decls.push([`logic ${range(t.width)}`, [name]]);
 	const tw = Math.max(...decls.map(([t]) => t.length));
-	for (const [t, names] of decls) out.push(`  ${t.padEnd(tw)} ${names};`);
+	for (const [t, list] of decls)
+		out.push(...declLines(`  ${t.padEnd(tw)} `, list));
+	if (hasAction) {
+		if (!f.options.exportAction)
+			out.push("  /* verilator lint_off UNUSEDSIGNAL */");
+		out.push(`  ${actionType} action;`);
+		if (!f.options.exportAction)
+			out.push("  /* verilator lint_on UNUSEDSIGNAL */");
+	}
 	out.push("");
 	// A const whose value is a ?: chain of two or more conditions (the else arm is
 	// another ?:) is one if / else if per condition.
@@ -666,7 +903,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		return arms.length >= 2 ? [...arms, { c: t, v: t }] : [];
 	};
 	const plainWires = f.wires.filter(
-		(x) => x.sv.k !== "sel" && chainOf(x.sv).length === 0,
+		(x) => x.sv.k !== "sel" && x.sv.k !== "prio" && chainOf(x.sv).length === 0,
 	);
 	if (plainWires.length > 0) {
 		const w = Math.max(...plainWires.map((x) => x.name.length));
@@ -695,7 +932,10 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		);
 	}
 	for (const x of f.wires) {
-		const arms = chainOf(x.sv);
+		const arms =
+			x.sv.k === "prio"
+				? [...x.sv.arms, { c: x.sv.dflt, v: x.sv.dflt }]
+				: chainOf(x.sv);
 		if (arms.length === 0) continue;
 		const rows = arms.map((a, i) =>
 			i === arms.length - 1
@@ -721,6 +961,12 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		out.push("");
 	}
 	out.push(...comb, "");
+	if (hasAction) {
+		out.push(
+			`  assign action = ${pkg}::${buildFn}(state_val, state_next, state_move);`,
+			"",
+		);
+	}
 	out.push(
 		...ffBlock("state", "state_val", f.entry.member, null, "state_next"),
 		"",
@@ -740,7 +986,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		if (dr.length > 0) out.push("");
 		out.push(
 			"  // exportState",
-			`  assign state_set_o  = ${order.length > 0 ? "|action" : "1'b0"};`,
+			"  assign state_set_o  = state_move;",
 			"  assign state_next_o = state_next;",
 			"  assign state_val_o  = state_val;",
 		);
@@ -751,7 +997,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	}
 	out.push("endmodule");
 	const wrap = f.options.wrap
-		? emitWrap(f, f.options.wrap, ports, bits, order.length)
+		? emitWrap(f, f.options.wrap, ports, bits, actionBits)
 		: [];
 	return { part, mod: out, wrap };
 }
@@ -875,6 +1121,18 @@ function emitWrap(
 	return out;
 }
 
+function packageNames(pkg: string) {
+	const seen = new Map<string, string>();
+	return (name: string, owner: string) => {
+		const prev = seen.get(name);
+		if (prev !== undefined)
+			throw new FsmError(
+				`fsm: package ${pkg} declares ${name} twice (${prev} and ${owner}); use distinct type and module names and statePrefix values`,
+			);
+		seen.set(name, owner);
+	};
+}
+
 /** A group's SV files and the package parts it hands to @SvEnum packages of other files.
  *  One file `stem` by default; with `split` one file per module (its package, module and
  *  wrapper), and `stem` keeps the group's own @SvEnum packages, if any. */
@@ -901,16 +1159,7 @@ export function emitGroup(
 	for (const p of own) {
 		const enums = g.enums.filter((x) => x.pkg === p);
 		const parts = shared.filter((x) => x.pkg === p);
-		// Every name of the package is declared once (statePrefix keeps state members apart).
-		const seen = new Map<string, string>();
-		const claim = (name: string, by: string) => {
-			const prev = seen.get(name);
-			if (prev)
-				throw new FsmError(
-					`fsm: package ${p} declares ${name} twice (${prev} and ${by}); give the state machines a statePrefix`,
-				);
-			seen.set(name, by);
-		};
+		const claim = packageNames(p);
 		for (const t of enums) {
 			claim(t.name, `@SvEnum ${t.name}`);
 			for (const m of t.members.values()) claim(m.sv, `@SvEnum ${t.name}`);
@@ -936,11 +1185,11 @@ export function emitGroup(
 	// Packages first (every module's types are declared before any module),
 	// then the state machines, then their logic-port wrappers.
 	const local = (p: PkgPart) => p.pkg === `${p.from}_pkg` && !own.has(p.pkg);
-	const pkgBlock = (p: PkgPart) => [
-		`package ${p.pkg};`,
-		...p.types,
-		"endpackage",
-	];
+	const pkgBlock = (p: PkgPart) => {
+		const claim = packageNames(p.pkg);
+		for (const name of p.names) claim(name, p.from);
+		return [`package ${p.pkg};`, ...p.types, "endpackage"];
+	};
 	const text = (blocks: string[][], lead: string[]) => {
 		const lines = [...head, ...lead];
 		blocks.forEach((b, i) => {

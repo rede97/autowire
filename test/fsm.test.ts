@@ -195,7 +195,7 @@ test("@FsmGroup({ file }) names the output; two groups on one stem fail", () => 
 	}
 }, 60_000);
 
-test("an action only on the self-loop S -> S is driven by action.keep_S", async () => {
+test("an action only on the self-loop S -> S is driven by action.move.keep_S", async () => {
 	const sv = await compileBody(`@Fsm
 async keep_ctl({
   go = Input(1),
@@ -217,8 +217,8 @@ async keep_ctl({
   }
 }`);
 	expect(sv).toContain("    logic keep_RUN;\n");
-	expect(sv).toMatch(/assign a = action\.keep_RUN;/);
-	expect(sv).toMatch(/assign b = action\.leave_IDLE;/);
+	expect(sv).toMatch(/assign a = action\.move\.keep_RUN;/);
+	expect(sv).toMatch(/assign b = action\.leave\.IDLE;/);
 	expect(sv).not.toContain("RUN_to_RUN");
 });
 
@@ -246,11 +246,77 @@ clr({
 	// Two states only: the call adds none; a is cleared on entering RUN, set on leaving it.
 	expect(sv).toMatch(/typedef enum logic \[0:0\] \{\n {4}IDLE,\n {4}RUN\n/);
 	expect(sv).toContain(
-		"      unique case (1'b1)\n        action.enter_RUN:  a <= 1'b0;\n        action.enter_IDLE: a <= 1'b1;\n",
+		"      unique case (1'b1)\n        action.enter.RUN:  a <= 1'b0;\n        action.enter.IDLE: a <= 1'b1;\n",
 	);
 	expect(sv).toContain(
-		"    end else if (action.enter_RUN) begin\n      b <= 4'h0;\n",
+		"    end else if (action.enter.RUN) begin\n      b <= 4'h0;\n",
 	);
+});
+
+test("tinting removes action-only branches from comb_state and expands them at consumers", async () => {
+	const sv = await compileBody(`@Fsm
+async tint_ctl({
+  go = Input(1),
+  alt = Input(1),
+  sel = Input(2),
+  p = Output(1),
+  ext = Dff(4, { external: true }),
+}) {
+  while (true) {
+    IDLE: await (go | alt).wait(1);
+    if (go) {
+      ext.set(5);
+      if (sel === 1) p.pulse();
+    }
+    NEXT: await go.wait(0);
+  }
+}`);
+	// comb_state has no inner if (go) / if (sel == 2'h1), no numbered _0/_1 edges, no === 1'b1.
+	expect(sv).not.toContain("_to_NEXT_0");
+	expect(sv).not.toContain("=== 1'b1");
+	expect(sv).not.toContain("state_cond_");
+	expect(sv).not.toContain("state_guard_");
+	expect(sv).not.toContain("state_drive_");
+	expect(sv).toContain(
+		"assign action = tint_ctl_pkg::tint_ctl_build_action(state_val, state_next, state_move);",
+	);
+	// External Dff _set is gated by if (go) at the consumer.
+	expect(sv).toContain(
+		"    if (action.enter.NEXT) begin\n      if (go) begin\n        ext_set  = 1'b1;\n        ext_next = 4'h5;",
+	);
+});
+
+test("shared Escape regions hoist into nested multi-label case and aggregate action.border", async () => {
+	const sv = await compileBody(`@Fsm
+async region_ctl({
+  abort = Input(1),
+  flag = Input(1),
+  step = Input(1),
+  done = Input(1),
+  clr = Output(1),
+}) {
+  while (true) {
+    try {
+      Escape(abort, "abort");
+      S0: await step.wait(1);
+      S1: await step.wait(0);
+      S2: await done.wait(1);
+    } catch {
+      if (flag) {
+        AB0: await abort.wait(0);
+      } else {
+        clr.pulse();
+        AB1: await abort.wait(0);
+      }
+    }
+  }
+}`);
+	// Shared Escape condition is hoisted once over S0, S1, S2.
+	expect(sv).toContain("      S0, S1, S2:\n        if (abort) begin");
+	// Consumer uses aggregated border or enter signal, not per-state S0_to_AB1 / S1_to_AB1 / S2_to_AB1.
+	expect(sv).not.toContain("S0_to_AB1");
+	expect(sv).not.toContain("S1_to_AB1");
+	expect(sv).not.toContain("S2_to_AB1");
 });
 
 test("an escape withdraws a waiting pop / push handshake in the cycle it fires", async () => {

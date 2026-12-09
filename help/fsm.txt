@@ -24,23 +24,26 @@ Source (.mjs, never executed; the compiler reads the AST)
                        enum members LPDDRPHY_<STATE>; omit stateEncoding to let synthesis pick
   @Fsm({ stateValues: { IDLE: 0, RUN: 2 } })   explicit member values, every state, fits the
                        binary width; excludes stateEncoding
-  @Fsm({ exportState: true })   outputs state_set_o = |action, state_next_o = state_next,
+  @Fsm({ exportState: true })   outputs state_set_o = state_move, state_next_o = state_next,
                        state_val_o = state_val (e.g. for a regfile RO field); leave unused ones open
-  @Fsm({ exportAction: true })   output action_o (<module>_action_t = the action struct); every
-                       enter_<S> is a member even if unused inside; on the _wrap a logic vector
+  @Fsm({ exportAction: true })   output action_o (<module>_action_t = normalized action struct
+                       { enter, leave[, move][, border] }); on the _wrap a logic vector
   @Fsm({ stateType: "my_state_e" })   state enum type in <module>_pkg, one member per line;
                        default <module>_state_e
-  @Fsm({ pkg: "my_pkg", statePrefix: "SM" })   state enum and action struct go into the @SvEnum
-                       package my_pkg (declared in this file or an imported one) instead of
-                       <module>_pkg; names in a shared package must be unique: give each a statePrefix
+  @Fsm({ pkg: "my_pkg", statePrefix: "SM" })   state enum, state_flags_t, decoder and action struct
+                       go into the @SvEnum package my_pkg (declared in this file or an imported one)
+                       instead of <module>_pkg; names in a shared package must be unique: give each a statePrefix
   @Fsm({ wrap: true | "name" })   also emits module <name>_wrap (or "name"): same ports, enum
                        ports (the state type too) as logic vectors, enum inputs cast in; for
                        the connector, which reads logic ports only
   File order: @SvEnum packages, every <module>_pkg, the modules, then the _wrap modules
-  Control signals: members of the packed struct action (<module>_action_t in <module>_pkg):
-                       enter_<T> every edge into T, leave_<S> every edge out of S,
-                       <A>_to_<B> one edge, keep_<S> the self-loop S -> S (not S_to_S);
-                       the comb block defaults action = '0
+  Control signals: normalized packed struct action (<module>_action_t), constructed from
+                       (state_val, state_next, state_move) by <module>_build_action:
+                       action.enter.<MEMBER> entering a state, action.leave.<MEMBER> leaving a state,
+                       action.move.<A>_to_<B> / keep_<S> (only transitions consumed by actions),
+                       action.border.<name> (aggregated Escape region exits);
+                       comb_state drives only {state_move, state_next}, action-only branches
+                       tint the consumer's own if / else block (no _0/_1 edge suffixes)
   undecorated async method   sub-FSM, inlined at each call: no module, no start / done
   undecorated plain method   actions / branches only, no states: call it as a statement
                        this.clr({ a, b }); no await, no label; not a value, Caller or Instance
@@ -89,7 +92,9 @@ Logic
   Operators: & | ^ ~ ! && || === !== < > <= >= ?: x.bits(i) x.bits(hi, lo)
   Select(sel, { RETRAIN: a, L1: b }, d): keys are sel's enum members (integer literals for a
     plain sel); const x = Select(...) → always_comb comb_x with case (sel), default d;
-    written in place → (sel == K0) ? v0 : ((sel == K1) ? v1 : d)
+    written in place → (sel == K0) ? v0 : ((sel == K1) ? v1 : d).
+    Select(1, { cond_a: v0, cond_b: v1 }, d) (or ALWAYS_1): priority if / else if / else over
+    1-bit condition names (X/Z falls through, never unique case (1'b1))
   No arithmetic: declare SV functions with SvPackage("pkg", { f: SvFunction({ args: { a: 8 }, ret: 8 }) })
     and call pkg.f(x); the user package is compiled before the generated .sv
   @FsmPort class: constructor(n) { this.f = Output(n); ... }; sync methods hold actions,

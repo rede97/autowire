@@ -2,6 +2,14 @@
 
 版本号和 GitHub Release 说明以本文件最上面一条 `## [x.y.z] - YYYY-MM-DD` 为准。`package.json` 的 `version` 必须和它相同。`hdxml` 是独立项目（[`rede97/hdxml`](https://github.com/rede97/hdxml)），用自己的版本，本文件只记录 `hdxml-version.txt` 钉的版本变化。
 
+## [2.9.13] - 2026-12-09
+
+- **破坏性：fsm 控制信号改为规范化 `action`**：`<模块名>_action_t` 变成 `{ enter, leave[, move][, border] }`。`action.enter.<S>` / `action.leave.<S>` 对每个状态各有一位（成员名是 enum 成员名，带 `statePrefix`）；`action.move.<A>_to_<B>` / `keep_<S>` 只含被动作用到的边；`action.border.<名字>` 汇总同一个 `Escape` 的多个出错出口。旧的 `action.enter_S` / `leave_S` / `A_to_B` 成员不再生成，用了 `exportAction` 的外部逻辑要改成 `action_o.enter.<S>`。package 里新增 `<模块名>_state_flags_t`、`<模块名>_decode_state` 和 `<模块名>_build_action`；模块内的 `action` 声明包在 `/* verilator lint_off UNUSEDSIGNAL */` 里（导出 `action_o` 时不加）（[`docs/state/async-fsm.md`](docs/state/async-fsm.md) §3.6、§6.5）。
+- **fsm 次态块只写去向**：`comb_state` 只驱动 `{state_move, state_next}`，`action` 由 `assign action = <模块名>_build_action(state_val, state_next, state_move);` 构造。`exportState` 的 `state_set_o` 改为 `state_move`。
+- **fsm 只影响动作的分支不再拆边**：同一对状态之间只决定动作是否执行、或写哪个值的 `if` / `else`，写进这个动作自己的驱动块（`action.move.<A>_to_<B>` 那一行下面的 `if (c) ... else ...`），不再进 `comb_state`，也不再生成 `A_to_B_0` / `keep_S_1` 这类带序号的信号；每对 `(A, B)` 只有一个 move 信号。条件不成立的一臂没有写入时，`Dff` 保持、输出为 0、`external` 的 `Dff` 的 `_set` 为 0。
+- **fsm `Escape` 区域只判断一次**：同一个 `Escape` 覆盖的状态在 `comb_state` 里合成一组 `case` 标签，出错条件写一次，`else` 里按状态嵌套 `unique case (state_val)`，不再在每个状态里重复整串 `if / else if`。状态寄存器和 enum 不变（§3.7）。
+- **fsm `Select(1, { cond: v, ... }, dflt)`**：按书写顺序的优先级多选一（也可写 `Select(ALWAYS_1, ...)`），键是 1 位信号名，生成 `if / else if / else`，用来代替多层嵌套的 `?:`。条件不保证互斥，不生成 `unique case (1'b1)`（§2.1）。
+- **fsm 生成格式**：`logic` 声明和长的或链按 100 列折行；同一个 package 里的名字重复时报错。
 ## [2.9.12] - 2026-12-08
 
 - **文档**：修正 Wishbone regfile `Block` 下直接 Field 的自动 Cell 布局说明，明确直接 Field 之间不共享自动 Cell，旁路端口按分片导出，并区分布局容器与总线地址 Region。

@@ -12,7 +12,9 @@ export type Sv =
 	/** User SV function call `pkg::fn(args)` (§2.3). */
 	| { k: "call"; fn: string; args: Sv[] }
 	/** `Select(sel, { KEY: v, ... }, dflt)`: a `case (sel)` (§2.1); inline it reads as a ?: chain. */
-	| { k: "sel"; sel: Sv; arms: { key: Sv; v: Sv }[]; dflt: Sv };
+	| { k: "sel"; sel: Sv; arms: { key: Sv; v: Sv }[]; dflt: Sv }
+	/** `Select(1, { cond: v, ... }, dflt)`: priority `if / else if / else` (X/Z falls through). */
+	| { k: "prio"; arms: { c: Sv; v: Sv }[]; dflt: Sv };
 
 /** Source position path: code inlined from a sub-FSM sorts at its call site. */
 export type Key = number[];
@@ -342,11 +344,44 @@ export type Tree =
 	| { k: "leaf"; edge: Edge }
 	| { k: "if"; cond: Sv; yes: Tree; no: Tree };
 
-/** A move-like control signal: high on exactly the cycles one of `edges` is taken. */
-export interface Signal {
+/** One distinct (from, to) state transition used by consumers (`action.move.<name>`). */
+export interface MoveEdge {
+	/** `keep_<S>` for a self-loop, else `<FROM>_to_<TO>` (without statePrefix). */
 	name: string;
-	kind: "enter" | "leave" | "edge";
-	edges: Set<Edge>;
+	from: State;
+	to: State;
+}
+
+/** One region-level escape exit (`action.border.<name>`), aggregating all source states
+ *  that leave an Escape region through the same escape handler. */
+export interface BorderDef {
+	name: string;
+	/** Source states leaving through this escape exit. */
+	sources: State[];
+	/** Target states reached by this escape exit. */
+	targets: State[];
+	/** Pairs (from, to) covered by this border. */
+	pairs: { from: State; to: State }[];
+}
+
+/** Tinted per-target write tree under a single transition (from -> to):
+ *  conditions stay as SV if/else at the consumer, preserving 4-state X/Z semantics. */
+export type TintTree =
+	| { k: "none" }
+	| { k: "write"; value: Sv; text: string }
+	| { k: "if"; cond: Sv; yes: TintTree; no: TintTree };
+
+/** Normalized action drive reference (`action.enter.*`, `action.leave.*`, `action.move.*`, `action.border.*`). */
+export type DriveRef =
+	| { k: "enter"; state: State }
+	| { k: "leave"; state: State }
+	| { k: "move"; move: MoveEdge }
+	| { k: "border"; border: BorderDef };
+
+/** One case row of a consumer driver: mutually exclusive drives sharing the same TintTree. */
+export interface TargetRow {
+	drives: DriveRef[];
+	tint: TintTree;
 }
 
 /** @Fsm({ statePrefix, stateEncoding, stateValues, exportState }) (§6.5). */
@@ -359,7 +394,7 @@ export interface FsmOptions {
 	stateValues?: { values: Map<string, bigint>; node: Node };
 	/** Output ports state_set_o / state_next_o / state_val_o. */
 	exportState?: boolean;
-	/** Output port action_o (the <module>_action_t struct, every enter_<S> included). */
+	/** Output port action_o (the normalized <module>_action_t struct). */
 	exportAction?: boolean;
 	/** Module name of a logic-typed wrapper (enum ports as logic vectors). */
 	wrap?: string;
@@ -372,7 +407,7 @@ export interface FsmOptions {
 
 /** How a state leaves: its escapes first (higher priority), then its own condition. */
 export interface Exit {
-	escapes: { cond: Sv; tree: Tree }[];
+	escapes: { cond: Sv; tree: Tree; name?: string; node: Node }[];
 	/** null for a trap state. */
 	tree: Tree | null;
 }
@@ -391,12 +426,12 @@ export interface Fsm {
 	entry: State;
 	/** Per state: how it leaves. */
 	exits: Map<State, Exit>;
-	/** Signals driving each action site. */
-	drive: Map<Action, Signal[]>;
-	/** Signals asserted on each edge (move and edge kinds). */
-	onEdge: Map<Edge, Signal[]>;
-	/** leave_S signal of a state, when some action uses it. */
-	leave: Map<State, Signal>;
+	/** Per writable target (Output / Dff): tinted conditional drive rows. */
+	plans: Map<OutputPort | DffReg, TargetRow[]>;
+	/** Distinct (from, to) transitions consumed via `action.move.<name>`. */
+	moves: MoveEdge[];
+	/** Region-level escape borders consumed via `action.border.<name>`. */
+	borders: BorderDef[];
 }
 
 /** One function of a user SV package (§2.3). */

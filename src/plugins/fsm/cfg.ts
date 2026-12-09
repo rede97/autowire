@@ -206,6 +206,7 @@ export class BodyCompiler {
 		string,
 		{ wire: Wire; ref: { k: "atom"; text: string }; fn: string }
 	>();
+	private prioCount = 0;
 	/** let values read by the expression being compiled. */
 	private touched: LetSource[] = [];
 	private readonly lets: { b: LetBinding; src: Src }[] = [];
@@ -241,6 +242,25 @@ export class BodyCompiler {
 			builtin: (n) => this.unit.builtins.get(n),
 			pkg: (n) => this.unit.packages.get(n),
 			enumType: (n) => this.unit.enums.get(n),
+			priority: (sig, node) => {
+				const name = `state_sel_${this.prioCount++}`;
+				this.claim(name, node);
+				this.wires.push({
+					name,
+					width: sig.width,
+					enum: sig.enum,
+					sv: sig.sv,
+					node,
+					key: this.at(node),
+					used: true,
+				});
+				return {
+					sv: atom(name),
+					width: sig.width,
+					enum: sig.enum,
+					named: true,
+				};
+			},
 			userCall: (pkg, fn, args, node) => {
 				const sv: Sv = {
 					k: "call",
@@ -562,7 +582,7 @@ export class BodyCompiler {
 				continue;
 			}
 			this.touched = [];
-			const sig = evalSig(this.ecx, init);
+			const sig = evalSig(this.ecx, init, { keepPrio: true });
 			if (this.touched.length > 0) src.fail(init, LET_LATE);
 			const start = x.start ?? 0;
 			if (sig.value !== undefined || sig.named) {
