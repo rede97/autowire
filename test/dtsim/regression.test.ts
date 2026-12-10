@@ -66,6 +66,50 @@ describe("regression", () => {
 		expect(bad.stderr).toContain("unknown group");
 	});
 
+	test("--case list runs as a temp group and lands in result.txt", async () => {
+		const ws = await makeWorkspace();
+		const plan = await runDtsim(ws, [
+			"plan",
+			"--case",
+			"test_hello_world, test_bar_basic ,test_hello_world",
+		]);
+		expect(plan.code).toBe(0);
+		expect(plan.stdout).toContain("2 cases in");
+		expect(plan.stdout).not.toContain("test_quick_smoke");
+		const result = await runDtsim(ws, [
+			"regr",
+			"--case",
+			"test_hello_world,test_bar_basic",
+			"--plain",
+		]);
+		expect(result.code).toBe(0);
+		expect(result.stdout).toMatch(/temp_cases_\d{14}/);
+		expect(result.stdout).toContain("test_hello_world");
+		expect(result.stdout).toContain("test_bar_basic");
+		expect(result.stdout).not.toContain("test_quick_smoke");
+		const text = await Bun.file(
+			join(ws.out, "regression", "result.txt"),
+		).text();
+		expect(text).toContain("test_hello_world");
+		expect(text).toContain("test_bar_basic");
+		expect(text).not.toContain("test_quick_smoke");
+	});
+
+	test("--case and a group are exclusive; an unknown id fails", async () => {
+		const ws = await makeWorkspace();
+		const both = await runDtsim(ws, [
+			"regr",
+			"base",
+			"--case",
+			"test_hello_world",
+		]);
+		expect(both.code).toBe(1);
+		expect(both.stderr).toContain("not both");
+		const unknown = await runDtsim(ws, ["regr", "--case", "test_nope"]);
+		expect(unknown.code).toBe(1);
+		expect(unknown.stderr).toContain('testcase "test_nope" not found');
+	});
+
 	test("workspace seeds: shared seeds, random=false still runs once", async () => {
 		const ws = await makeWorkspace();
 		const result = await runDtsim(ws, ["regr", "base"], {

@@ -473,6 +473,26 @@ export function resolveGroup(ws: ResolvedWorkspace, group: string): string[] {
 	return unique;
 }
 
+/** A `--case` list as an ordinary group: its members are the comma-separated
+ * case ids (patterns allowed), under a name no config group needs to carry.
+ *  The workspace is copied, not changed. */
+export function caseGroup(
+	ws: ResolvedWorkspace,
+	list: string,
+): { ws: ResolvedWorkspace; group: string } {
+	const ids = list
+		.split(",")
+		.map((id) => id.trim())
+		.filter(Boolean);
+	if (ids.length === 0) {
+		throw new Error("dtsim: --case needs case ids, comma-separated");
+	}
+	const now = new Date();
+	const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+	const group = `temp_cases_${local.toISOString().slice(0, 19).replace(/[-:T]/g, "")}`;
+	return { ws: { ...ws, groups: new Map(ws.groups).set(group, ids) }, group };
+}
+
 /** Re-materialize the DSL next to the config so user files can import it. */
 export async function ensureDsl(configDir: string): Promise<string> {
 	const dir = join(configDir, ".dtsim", "dsl");

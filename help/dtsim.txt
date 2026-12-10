@@ -23,8 +23,9 @@ Layout
 Commands
   run <case>                 compile + simulate one case (--compile-only, --sim-only,
                              --interactive); case ids are dotted (base.sub.sub)
-  regr [group]               regression (default *): shared compiles per build
-  plan [group]               the regression plan tree, no run
+  regr [group]               regression (default *): shared compiles per build;
+                             --case a,b,c runs those cases as a temp group
+  plan [group]               the regression plan tree, no run (--case as regr)
   list [case]                case trees (default 2 levels; -L <n>, --all; a case scopes)
   groups                     regression groups
   env --case <id>            the environment a case would get (--phase, --show-values)
@@ -62,8 +63,9 @@ Agent workflow
   4. On a failure read <dir>/error.txt first (status, phase, grader rows,
      excerpt), then the log it names. Rerun by hand: <case>/run_compile,
      <case>/<seed>/run_sim [-s seed].
-  5. dtsim regr <group> --plain; the stdout ends with a results tree and a
-     Summary table; `results --dir dt/simout/regression` re-reads it later.
+  5. dtsim regr <group> --plain (or --case a,b for listed cases); the stdout
+     ends with a results tree and a Summary table; `results --dir
+     dt/simout/regression` re-reads it later.
   Statuses: PASS, PASS WITH ERRORS, FAIL, NO SIM LOG, ABORTED (from sim.log
   via the grader, never the exit code). Each run starts compile.log / sim.log
   empty, so a rerun in the same dir is graded on its own output.

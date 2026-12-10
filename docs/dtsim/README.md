@@ -44,9 +44,9 @@ dtsim run test_hello_world.cosim      # subcase: base + suffix overlay
 dtsim run test_bar_basic --random 5       # config-registered seed option
 dtsim run test_hello_world --compile-only
 dtsim run test_hello_world --sim-only -d nightly
-dtsim plan [group]                    # compile-group plan only
-dtsim regr [group]                    # execute a regression (default: * = top-level cases)
-dtsim list [case] [-L n] [--all]      # case trees (default 2 levels; a case scopes)
+dtsim plan [group] [--case a,b]         # compile-group plan only
+dtsim regr [group] [--case a,b]         # execute a regression (default: * = top-level cases)
+dtsim list [case] [-L n] [--all]        # case trees (default 2 levels; a case scopes)
 dtsim groups
 dtsim results --dir dt/simout/regression [--recheck] [--csv]
 dtsim env --case test_bar_basic.cosim [--phase compile] [--show-values]
@@ -255,6 +255,11 @@ hello.SubCase("timing", { grader: helloGrader.extend({ error: ["re:ERROR:.*timin
   concrete cases it fronts, never the base. Members keep their order, patterns
   expand in tree order, duplicates drop. A pattern matching nothing, an unknown
   id, or a case object outside an exported tree fails when the group is used.
+- `dtsim regr --case a,b,c`（`plan` 同样）把逗号分隔的 case 当成一个普通的临时 group
+  来跑，名字是 `temp_cases_<时间戳>`，Header 的 Group 行显示它；成员规则与 `Group(name, members)`
+  相同（精确 id、基类名、id pattern，去重，`tools` 不匹配的照常跳过）。`--case` 与 group
+  参数不能同时给。结果仍写 `dt/simout/[<label>/]regression/`（`result.txt`、`dresults`），
+  与其它回归共用同一棵输出树。
 
 A family of small cases that share modifiers is plain TypeScript:
 

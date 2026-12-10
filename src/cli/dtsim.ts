@@ -10,10 +10,12 @@ import chalk from "chalk";
 import { Command, Option } from "commander";
 import type { WorkspaceEnv } from "../dtsim/core/config.ts";
 import {
+	caseGroup,
 	findCase,
 	loadWorkspace,
 	loadWorkspaceEnv,
 	mergeCase,
+	type ResolvedWorkspace,
 	resolveGroup,
 } from "../dtsim/core/config.ts";
 import {
@@ -100,6 +102,20 @@ function addCommon(cmd: Command): Command {
 		.option("--plain", "no dashboard; one line per task", false);
 }
 
+/** The workspace and group a regr / plan runs: the group argument, or the
+ *  `--case` list as an ordinary group with a name of its own. */
+async function loadSelection(
+	opts: CommonOpts & { case?: string },
+	group: string | undefined,
+): Promise<{ ws: ResolvedWorkspace; group: string }> {
+	const ws = await loadWorkspace({ mode: "regr" });
+	if (opts.case === undefined) return { ws, group: group ?? "*" };
+	if (group !== undefined) {
+		throw new Error("dtsim: give a group or --case, not both");
+	}
+	return caseGroup(ws, opts.case);
+}
+
 /** Attach the dtsim subcommands to `cmd` (autowire's `dtsim` or a bare program). */
 function addDtsimCommands(cmd: Command, env: WorkspaceEnv): Command {
 	const run = addCommon(
@@ -132,34 +148,43 @@ function addDtsimCommands(cmd: Command, env: WorkspaceEnv): Command {
 	const regr = addCommon(
 		cmd
 			.command("regr [group]")
-			.description("run a regression group or pattern (default: *)"),
-	).action(async (group: string | undefined, opts: CommonOpts) => {
-		const ws = await loadWorkspace({ mode: "regr" });
-		const controller = new AbortController();
-		process.once("SIGINT", () => controller.abort());
-		process.exitCode = await runRegression(ws, group ?? "*", {
-			...engineOpts(opts, false),
-			regression: true,
-			abort: controller.signal,
-		});
-	});
+			.description("run a regression group or pattern (default: *)")
+			.option("--case <ids>", "comma-separated case ids instead of a group"),
+	).action(
+		async (group: string | undefined, opts: CommonOpts & { case?: string }) => {
+			const sel = await loadSelection(opts, group);
+			const controller = new AbortController();
+			process.once("SIGINT", () => controller.abort());
+			process.exitCode = await runRegression(sel.ws, sel.group, {
+				...engineOpts(opts, false),
+				regression: true,
+				abort: controller.signal,
+			});
+		},
+	);
 
 	const plan = addCommon(
-		cmd.command("plan [group]").description("print the compile-group plan"),
-	).action(async (group: string | undefined, opts: CommonOpts) => {
-		// The plan of a regression: the factory sees the same mode regr does.
-		const ws = await loadWorkspace({ mode: "regr" });
-		const groups = planGroups(ws, group ?? "*", opts.label);
-		const seeds = readSeeds(ws.seeds);
-		const text = planText(groups, (c) => seedsFor(c, seeds), {
-			tool: ws.tool.name,
-			ids: skippedCases(ws, group ?? "*"),
-		});
-		console.log(text);
-		const dir = regressionDir(ws, opts.label);
-		await mkdir(dir, { recursive: true });
-		await writeFile(join(dir, "regression.txt"), `${plain(text)}\n`);
-	});
+		cmd
+			.command("plan [group]")
+			.description("print the compile-group plan")
+			.option("--case <ids>", "comma-separated case ids instead of a group"),
+	).action(
+		async (group: string | undefined, opts: CommonOpts & { case?: string }) => {
+			// The plan of a regression: the factory sees the same mode regr does.
+			const sel = await loadSelection(opts, group);
+			const { ws } = sel;
+			const groups = planGroups(ws, sel.group, opts.label);
+			const seeds = readSeeds(ws.seeds);
+			const text = planText(groups, (c) => seedsFor(c, seeds), {
+				tool: ws.tool.name,
+				ids: skippedCases(ws, sel.group),
+			});
+			console.log(text);
+			const dir = regressionDir(ws, opts.label);
+			await mkdir(dir, { recursive: true });
+			await writeFile(join(dir, "regression.txt"), `${plain(text)}\n`);
+		},
+	);
 
 	const list = cmd
 		.command("list [case]")
