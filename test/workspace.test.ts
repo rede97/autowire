@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadPortGroups } from "../src/core/connect.ts";
 import {
 	defaultToml,
 	findWorkspace,
@@ -323,6 +324,110 @@ c = "fw/gen/bus"
 		const d3 = tempWorkspace('[hdxml]\nbin = "x"\n');
 		await expect(loadWorkspace(join(d3, "autowire.toml"))).rejects.toThrow(
 			"[analysis] hdxml_bin",
+		);
+	});
+
+	test("[workspace] port_groups: a list, workspace-relative, unset is empty", async () => {
+		const dir = tempWorkspace(
+			'[workspace]\nname = "test"\nport_groups = ["sot/clk.html"]\n',
+		);
+		mkdirSync(join(dir, "sot"), { recursive: true });
+		writeFileSync(
+			join(dir, "sot", "clk.html"),
+			`<autowire>
+				<aw-port-group name="Clock / reset" match="^clk$" order="name">
+					<aw-port-match match="^rst"></aw-port-match>
+					<aw-port-match inst="u_tap"></aw-port-match>
+				</aw-port-group>
+			</autowire>`,
+		);
+		const cfg = await loadWorkspace(join(dir, "autowire.toml"));
+		expect(cfg.portGroupsHtml).toEqual([join(dir, "sot", "clk.html")]);
+		expect(await loadPortGroups(cfg)).toEqual(
+			new Map([
+				[
+					"Clock / reset",
+					{
+						name: "Clock / reset",
+						selectors: [
+							{ match: "^clk$", inst: null },
+							{ match: "^rst", inst: null },
+							{ match: null, inst: "u_tap" },
+						],
+						byName: true,
+					},
+				],
+			]),
+		);
+	});
+
+	test("port_groups files merge in list order; a group in two files is an error", async () => {
+		const dir = tempWorkspace(
+			'[workspace]\nname = "test"\nport_groups = ["a.html", "b.html"]\n',
+		);
+		const a = join(dir, "a.html");
+		const b = join(dir, "b.html");
+		writeFileSync(
+			a,
+			`<autowire><aw-port-group name="Clock" match="^clk$"></aw-port-group></autowire>`,
+		);
+		writeFileSync(
+			b,
+			`<autowire><aw-port-group name="UART" match="^uart_"></aw-port-group></autowire>`,
+		);
+		const cfg = await loadWorkspace(join(dir, "autowire.toml"));
+		expect([...(await loadPortGroups(cfg)).keys()]).toEqual(["Clock", "UART"]);
+		// The same name twice: across files, then inside one file.
+		writeFileSync(
+			b,
+			`<autowire>
+				<aw-port-group name="UART" match="^uart_"></aw-port-group>
+				<aw-port-group name="Clock" match="^clk$"></aw-port-group>
+			</autowire>`,
+		);
+		await expect(loadPortGroups(cfg)).rejects.toThrow(
+			`group "Clock" is defined in both ${a} and ${b}`,
+		);
+		writeFileSync(
+			a,
+			`<autowire>
+				<aw-port-group name="A" match="^a"></aw-port-group>
+				<aw-port-group name="A" match="^b"></aw-port-group>
+			</autowire>`,
+		);
+		await expect(loadPortGroups(cfg)).rejects.toThrow(
+			`group "A" is defined in both ${a} and ${a}`,
+		);
+	});
+
+	test("port_groups: bad key, absolute path, missing file, no root, nameless group", async () => {
+		const bad = tempWorkspace(
+			'[workspace]\nname = "test"\nport_groups = "a.html"\n',
+		);
+		await expect(loadWorkspace(join(bad, "autowire.toml"))).rejects.toThrow(
+			"must be a list",
+		);
+		const abs = tempWorkspace(
+			'[workspace]\nname = "test"\nport_groups = ["C:/x.html"]\n',
+		);
+		await expect(loadWorkspace(join(abs, "autowire.toml"))).rejects.toThrow(
+			"not absolute",
+		);
+		const dir = tempWorkspace(
+			'[workspace]\nname = "test"\nport_groups = ["a.html"]\n',
+		);
+		const cfg = await loadWorkspace(join(dir, "autowire.toml"));
+		await expect(loadPortGroups(cfg)).rejects.toThrow(
+			`port-group library not found: ${join(dir, "a.html")}`,
+		);
+		writeFileSync(join(dir, "a.html"), "<html></html>");
+		await expect(loadPortGroups(cfg)).rejects.toThrow("no <autowire> root");
+		writeFileSync(
+			join(dir, "a.html"),
+			"<autowire><aw-port-group></aw-port-group></autowire>",
+		);
+		await expect(loadPortGroups(cfg)).rejects.toThrow(
+			"aw-port-group without name",
 		);
 	});
 });

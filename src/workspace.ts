@@ -97,6 +97,9 @@ export interface WorkspaceConfig {
 	styleNetType: "logic" | "wire" | "auto";
 	/** Named connect units ([connect.<id>] html + deps); DAG validated at load */
 	connectUnits: ConnectUnit[];
+	/** Shared port-group library HTML files ([workspace] port_groups), merged
+	 *  in order; empty = none. */
+	portGroupsHtml: string[];
 	/** DV sim units ([sim.<id>] html + deps); may depend on connect ids */
 	simUnits: ConnectUnit[];
 	/** Type-A wishbone SoT sources ([wishbone.<source_id>] ts=) */
@@ -325,6 +328,19 @@ export async function loadWorkspace(
 		throw new Error(
 			`autowire.toml: [workspace] name "${wsName}" must match [A-Za-z_][A-Za-z0-9_]* (used for file names and C include guards)`,
 		);
+	const portGroupsRaw = workspace.port_groups ?? [];
+	if (
+		!Array.isArray(portGroupsRaw) ||
+		portGroupsRaw.some((p) => typeof p !== "string" || p.length === 0)
+	)
+		throw new Error(
+			"autowire.toml: [workspace] port_groups must be a list of workspace-relative paths",
+		);
+	for (const p of portGroupsRaw)
+		if (isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))
+			throw new Error(
+				`autowire.toml: [workspace] port_groups "${p}" must be workspace-relative, not absolute`,
+			);
 	const dump = isObj(workspace.dump) ? workspace.dump : {};
 	const connect = isObj(doc.connect) ? doc.connect : {};
 	const sim = isObj(doc.sim) ? doc.sim : {};
@@ -525,6 +541,7 @@ export async function loadWorkspace(
 		styleLocalparamUpper: style.localparam_upper === true,
 		styleNetType: netType === "wire" || netType === "auto" ? netType : "logic",
 		connectUnits,
+		portGroupsHtml: portGroupsRaw.map(rel),
 		simUnits,
 		wishboneSources,
 		fsmSources,

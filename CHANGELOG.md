@@ -2,6 +2,11 @@
 
 版本号和 GitHub Release 说明以本文件最上面一条 `## [x.y.z] - YYYY-MM-DD` 为准。`package.json` 的 `version` 必须和它相同。`hdxml` 是独立项目（[`rede97/hdxml`](https://github.com/rede97/hdxml)），用自己的版本，本文件只记录 `hdxml-version.txt` 钉的版本变化。
 
+## [Unreleased]
+
+- connect 新增导出端口**公共分组库**：`autowire.toml` 的 `[workspace] port_groups = ["…html", …]` 按分类列出库文件（每个文件只有 `<autowire>` 根、只含 `aw-port-group`），加载时按列表顺序合并成一个库，组名重复报错。模块用自己的 `aw-port-groups` 逐条引入：`<aw-port-group base="组名">` 原样引入，`base` 元素上的 `match` / `inst` / `aw-port-match` 追加在库选择器之后；`name=` 在本模块改名，`order="name"` 按名字排（否则沿用库组的设置）。库文件里不允许 `inst`（它指向某个模块的 `aw-inst`），由 `connect check` 报错；`base` 指向不存在的组、库组正则不合法同样报错。页面经 `GET /api/units` 读取同一份库。契约见 `docs/connect/html.md` §4.1.1、`docs/workspace/toml.md`。
+- dtsim 新增 `dtsim regr --case a,b,c`（`plan` 同样支持）：把逗号分隔的 case 当成一个普通的临时 group 来跑，组名 `temp_cases_<时间戳>`，显示在 Regression 表的 `Group` 行。成员规则与配置里的 `Group(name, members)` 相同（精确 id、基类名展开、id pattern、去重，`tools` 不匹配的 case 照常跳过）；`--case` 与 group 参数不能同时给，不存在的 case 名直接报错。结果仍写 `dt/simout/[<label>/]regression/result.txt`。见 `docs/dtsim/README.md`。
+
 ## [2.10.0] - 2026-12-10
 
 - **破坏性：fsm 出错出口改为函数式 `Escape`，`try` / `catch` / `Raise` 删除**：写法是 `[L:] [r =] await Escape(c, 任务)`，任务是一个等待（`x.wait(v)`）、一次 `push` / `pop`、一个子状态机或接口方法调用，或者另一个 `Escape(...)`，写在参数里、不带 `await`。`c` 成立时任务里的每个状态都离开到调用后面的语句，优先于状态自己的离开条件，外层 `Escape` 优先；任务的返回值照常传出。紧跟调用的 `if (c) { ... }` 就是处理流程：出错那一拍 `c` 仍成立，任务自己结束时编译器已知 `c` 不成立。`try` / `catch`、`throw`、`import { Raise }` 现在是编译期错误；原来的 `throw Raise()` 用普通分支绕开调用。改写对照表见 [`docs/state/async-fsm.md`](docs/state/async-fsm.md) §3.7。

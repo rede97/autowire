@@ -74,6 +74,8 @@ const state: {
 	style: { paramInline?: boolean } & PrintStyle;
 	units: UnitMeta[]; // topo order: deps first
 	unitMods: Map<string, string>; // mod name → unit id (top-level aw-mod of each unit)
+	/** Shared port-group library by group name (docs/connect/html.md §4.1.1). */
+	portGroups: Map<string, PortGroupDef>;
 	current: string | null; // current unit id
 	docs: Map<string, UnitEntry>;
 	leafCache: Map<string, AwEngine.ModFacts | null>;
@@ -94,6 +96,7 @@ const state: {
 	style: { paramInline: true },
 	units: [],
 	unitMods: new Map(),
+	portGroups: new Map(),
 	current: null,
 	docs: new Map(),
 	leafCache: new Map(),
@@ -712,6 +715,14 @@ interface UnitsMeta {
 	} & PrintStyle;
 	units: UnitMeta[];
 	defaultUnit: string | null;
+	portGroups?: PortGroupDef[];
+}
+
+/** One group of the shared port-group library, as /api/units sends it. */
+interface PortGroupDef {
+	name: string;
+	selectors: { match: string | null; inst: string | null }[];
+	byName: boolean;
 }
 
 interface RtlIndexSummary {
@@ -1024,6 +1035,7 @@ async function buildCtx(
 			unitKind: unit.kind ?? "connect",
 			unitDeps: unit.deps,
 			unitMods: state.unitMods,
+			portGroups: state.portGroups,
 			leaf: (m: string) => state.leafCache.get(m) ?? null,
 			wrapper: (m: string) =>
 				(wrappers.get(m) ?? null) as AwEngine.ModFacts | null,
@@ -1519,6 +1531,7 @@ async function init(): Promise<void> {
 	const meta = await fetchJson<UnitsMeta>("/api/units");
 	state.units = meta.units;
 	state.workspace = meta.workspace;
+	state.portGroups = new Map((meta.portGroups ?? []).map((g) => [g.name, g]));
 	if (meta.style) state.style = meta.style;
 	$("#ws-name").textContent = meta.workspace.split("/").pop() ?? "";
 	// Top-level mod names per unit (cross-unit reference checks).

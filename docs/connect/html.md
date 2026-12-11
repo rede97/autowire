@@ -397,6 +397,53 @@ visible(M) = { M 的直接子 aw-mod name }        # 结构拥有，始终可例
 - `check` 报错：缺 `name`、组名重复、正则不合法、`inst` 不是本层 `aw-inst@id`、既无组选择器也无 `aw-port-match`、`aw-port-match` 两个属性都没写、`order` 不是 `name`、组下出现别的标签、`aw-tb-mod` 上写了 `aw-port-groups`。
 - 端口顺序改变后，`.autowire/connect/<id>.xml` 快照的端口顺序随之改变，父单元按子模块端口表排的自动导出顺序也跟着变（同一 HTML → 同一结果）。
 
+##### 公共分组库（`base`）
+
+多个模块共用的分组写在库文件里，不再每个 HTML 抄一份。`autowire.toml` 的 `[workspace] port_groups` 按分类列出库文件（工作区相对路径，可省略）：
+
+```toml
+[workspace]
+name = "soc"
+port_groups = ["sot/groups/clk.html", "sot/groups/bus.html"]
+```
+
+每个库文件是一个只有 `<autowire>` 根的 HTML，里面只放 `aw-port-group`，没有 `aw-mod`、没有脚本。所有文件按列表顺序解析后合并成**一个**库，按 `name` 索引；同一个组名出现在两个文件里（或同一文件里两次）⇒ 加载报错，因为 `base` 只写组名。
+
+```html
+<!-- sot/groups/clk.html -->
+<autowire>
+  <aw-port-group name="Clock / reset">
+    <aw-port-match match="^clk"></aw-port-match>
+    <aw-port-match match="^rst"></aw-port-match>
+  </aw-port-group>
+</autowire>
+```
+
+模块用自己的 `aw-port-groups` **逐条**引入，顺序就是这里的书写顺序：
+
+```html
+<aw-port-groups>
+  <!-- 原样引入库里的 "Clock / reset" -->
+  <aw-port-group base="Clock / reset"></aw-port-group>
+  <!-- 引入并扩展：库里的选择器在前，本模块的 aw-port-match 在后 -->
+  <aw-port-group base="JTAG">
+    <aw-port-match match="^tdo"></aw-port-match>
+  </aw-port-group>
+  <!-- 引入并改名（组名是本模块里打印的分组注释） -->
+  <aw-port-group name="Debug" base="JTAG"></aw-port-group>
+  <!-- 本模块私有的组，照旧 -->
+  <aw-port-group name="Local" inst="u_tap"></aw-port-group>
+</aw-port-groups>
+```
+
+- **`base="X"`**：`X` 是库里的组名。合并后的选择器 = 库里 `X` 的选择器（保持库内顺序）+ 本元素自己的 `match` / `inst` + 子 `aw-port-match`，按这个顺序排优先级。
+- **模块里的选择器是追加，不是筛选**：`base` 元素上的 `match` / `inst`（及其 `aw-port-match`）排在库选择器**之后**，各自独立命中端口，不会用来缩小库选择器的范围。要按实例限定，就在库里只写端口名规则，把 `inst` 写在模块的 `base` 元素上，并知道它会另外带进该实例的其他端口。
+- **组名**：不写 `name` 时沿用库里的组名；写了 `name` 则在本模块里改用它（只是分组注释的文字，`base` 仍然按 `X` 查找）。
+- **`order`**：`order="name"` 是唯一合法值。本元素写了 `order="name"` 就按名字排；没写则沿用库组的设置（库组是 `order="name"` 就按名字排）。库里已经按名字排的组，模块里没法改回不排序。
+- **`inst` 只能写在模块里**：`inst` 指的是某个模块自己的 `aw-inst@id`，库文件里没有实例可对照，所以库里的组**不允许**带 `inst`；需要时写在模块的 `base` 元素或其 `aw-port-match` 上。
+- 库本身由 `connect check` 检查（报在引入它的单元上）：库组的正则不合法、库组带 `inst`、库组没有任何选择器、`base` 指向库里不存在的组名，都是错误。
+- 库文件找不到、没有 `<autowire>` 根、`aw-port-group` 缺 `name`、组名重复 ⇒ 加载库时报错。页面经 `GET /api/units` 拿到同一份库。
+
 ### 4.2 dump 范围
 
 `connect run` **必须**收集**全部**相关 `aw-mod` 的 `aw-render`（含嵌套 `aw-submods` 与多 HTML 纳入的模块），不只顶层一棵子树。页面 [Run] 展示同一份文本，不写盘。

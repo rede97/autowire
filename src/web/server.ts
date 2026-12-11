@@ -10,7 +10,12 @@ import { join, resolve } from "node:path";
 import awBundle from "../../out/web/aw.js" with { type: "text" };
 // @ts-expect-error Bun text import
 import pageJs from "../../out/web/page.js" with { type: "text" };
-import { connectDir, pathInside, topoUnits } from "../core/connect.ts";
+import {
+	connectDir,
+	loadPortGroups,
+	pathInside,
+	topoUnits,
+} from "../core/connect.ts";
 import { LeafDb } from "../rtl/leaf.ts";
 import { indexFileName, loadRtlIndex } from "../rtl/rtlindex.ts";
 import { allUnits, findUnit, type WorkspaceConfig } from "../workspace.ts";
@@ -80,6 +85,8 @@ async function handleApi(
 				kind: u.kind,
 			})),
 			defaultUnit: state.defaultUnit,
+			// An array, not a Map: JSON has no Map. The page rebuilds it.
+			portGroups: [...(await loadPortGroups(ws)).values()],
 		});
 	}
 	if (req.method === "GET" && path === "/api/rtlindex") {

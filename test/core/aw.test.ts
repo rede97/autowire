@@ -713,6 +713,166 @@ describe("elaborate (render)", () => {
 				'aw-port-group "E": aw-port-match needs match or inst',
 			);
 		});
+
+		test("base pulls a library group, and the unit's selectors follow it", () => {
+			const lib = new Map([
+				[
+					"Clock / reset",
+					{
+						name: "Clock / reset",
+						selectors: [{ match: "^clk$", inst: null }],
+						byName: false,
+					},
+				],
+				[
+					"Serial",
+					{
+						name: "Serial",
+						selectors: [{ match: "^uart_rx$", inst: null }],
+						byName: false,
+					},
+				],
+			]);
+			// Groups are used in the unit's own order; a base can be renamed and
+			// extended, with the library's selectors ahead of the unit's.
+			const doc = mod(`<aw-port-groups>
+			<aw-port-group base="Serial">
+				<aw-port-match match="^ser_"></aw-port-match>
+			</aw-port-group>
+			<aw-port-group name="CLK" base="Clock / reset"></aw-port-group>
+			<aw-port-group name="Local" inst="u_tap"></aw-port-group>
+		</aw-port-groups>`);
+			const res = elaborate(doc, ctxWith({ leaf, jtag }, { portGroups: lib }));
+			expect(res.errors).toEqual([]);
+			// Serial: uart_rx (library) before ser_tx (unit); JTAG via a local inst.
+			expect(rendered(doc)).toEqual([
+				["uart_rx", "Serial"],
+				["ser_tx", null],
+				["clk", "CLK"],
+				["jtag_tck", "Local"],
+				["jtag_tdo", null],
+				["rst_n", "Other"],
+				["irq", null],
+			]);
+		});
+
+		test("a base group inherits the library's order=name unless the unit sets order", () => {
+			const lib = new Map([
+				[
+					"UART",
+					{
+						name: "UART",
+						selectors: [{ match: "^(uart_rx|ser_tx|irq)$", inst: null }],
+						byName: true,
+					},
+				],
+			]);
+			const doc = mod(
+				`<aw-port-groups><aw-port-group base="UART"></aw-port-group></aw-port-groups>`,
+			);
+			expect(
+				elaborate(doc, ctxWith({ leaf, jtag }, { portGroups: lib })).errors,
+			).toEqual([]);
+			expect(
+				rendered(doc)
+					.map(([n]) => n)
+					.slice(0, 3),
+			).toEqual(["irq", "ser_tx", "uart_rx"]);
+		});
+
+		test("check rejects an unknown base, and inst or a bad regex in the library", () => {
+			const lib = new Map([
+				[
+					"JTAG",
+					{
+						name: "JTAG",
+						selectors: [{ match: null, inst: "u_tap" }],
+						byName: false,
+					},
+				],
+				[
+					"Bad",
+					{
+						name: "Bad",
+						selectors: [{ match: "(", inst: null }],
+						byName: false,
+					},
+				],
+				["Empty", { name: "Empty", selectors: [], byName: false }],
+			]);
+			const doc = mod(`<aw-port-groups>
+			<aw-port-group base="Nope"></aw-port-group>
+		</aw-port-groups>`);
+			const errs = check(
+				doc,
+				ctxWith({ leaf, jtag }, { portGroups: lib }),
+			).errors.join("\n");
+			expect(errs).toContain(
+				'aw-port-group "Nope": base "Nope" is not in the port-group library',
+			);
+			expect(errs).toContain(
+				'port-group library "JTAG": inst="u_tap" is not allowed in the library',
+			);
+			expect(errs).toContain('port-group library "Bad": bad match regex "("');
+			expect(errs).toContain(
+				'port-group library "Empty": needs a match or an aw-port-match',
+			);
+		});
+
+		test("order=name on a base element turns sorting on where the library has it off", () => {
+			const lib = new Map([
+				[
+					"UART",
+					{
+						name: "UART",
+						selectors: [{ match: "^(uart_rx|ser_tx|irq)$", inst: null }],
+						byName: false,
+					},
+				],
+			]);
+			const doc = mod(
+				`<aw-port-groups><aw-port-group base="UART" order="name"></aw-port-group></aw-port-groups>`,
+			);
+			const res = elaborate(doc, ctxWith({ leaf, jtag }, { portGroups: lib }));
+			expect(res.errors).toEqual([]);
+			// The library leaves the §4.1 order; the unit's order="name" sorts.
+			expect(
+				rendered(doc)
+					.map(([n]) => n)
+					.slice(0, 3),
+			).toEqual(["irq", "ser_tx", "uart_rx"]);
+		});
+
+		test("selectors on a base element follow the library's; they do not narrow them", () => {
+			const lib = new Map([
+				[
+					"Serial",
+					{
+						name: "Serial",
+						selectors: [{ match: "^(ser_tx|uart_rx)$", inst: null }],
+						byName: false,
+					},
+				],
+			]);
+			// inst= on the base element is a selector of its own, appended
+			// after the library's: it adds ports, it does not filter them.
+			const doc = mod(
+				`<aw-port-groups><aw-port-group base="Serial" inst="u_uart"></aw-port-group></aw-port-groups>`,
+			);
+			const res = elaborate(doc, ctxWith({ leaf, jtag }, { portGroups: lib }));
+			expect(res.errors).toEqual([]);
+			// Library selector first (ser_tx, uart_rx in §4.1 order), then the
+			// u_uart ports it did not already take; jtag_* stay ungrouped.
+			expect(rendered(doc)).toEqual([
+				["ser_tx", "Serial"],
+				["uart_rx", null],
+				["clk", null],
+				["rst_n", null],
+				["irq", null],
+				["jtag_tck", "Other"],
+				["jtag_tdo", null],
+			]);
+		});
 	});
 
 	test("dimension conflict on one net is an error (after constant folding)", () => {

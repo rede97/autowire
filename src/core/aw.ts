@@ -51,6 +51,18 @@ export interface EngineCtx {
 	unitMods?: Map<string, string>;
 	leaf?: (mod: string) => ModFacts | null;
 	wrapper?: (mod: string) => ModFacts | null;
+	/** Shared port-group library (docs/connect/html.md §4.1.1): groups by
+	 *  name that a unit's `aw-port-group@base` pulls in. Plain data so every
+	 *  host (linkedom, happy-dom, browser) feeds the same structure. */
+	portGroups?: Map<string, PortGroupDef>;
+}
+
+/** One library group: banner plus ordered selectors. `match` / `inst` stay
+ *  raw; the engine compiles them, so a bad regex is reported on the library. */
+export interface PortGroupDef {
+	name: string;
+	selectors: { match: string | null; inst: string | null }[];
+	byName: boolean;
 }
 
 /** One unit's query root. happy-dom passes its Document; the page passes the
@@ -1000,9 +1012,32 @@ export function check(doc: UnitRoot, ctx: EngineCtx = {}): CheckResult {
 				);
 		}
 	}
+	checkPortGroupLib(ctx, res);
 	for (const mod of tops) checkMod(mod, ctx, res, [], new Set());
 	checkUnitRefs(doc, ctx, res);
 	return res;
+}
+
+/** The shared port-group library, checked on its own: the unit that first
+ *  uses it would otherwise carry the blame for a library mistake. */
+function checkPortGroupLib(ctx: EngineCtx, res: CheckResult): void {
+	const lib = ctx.portGroups;
+	if (!lib) return;
+	for (const [name, g] of lib) {
+		const gwhere = `port-group library "${name}"`;
+		if (g.selectors.length === 0)
+			res.errors.push(`${gwhere}: needs a match or an aw-port-match`);
+		for (const s of g.selectors) {
+			// A library file has no aw-inst, so an inst there could only be
+			// checked against whatever unit happens to use the group.
+			if (s.inst !== null)
+				res.errors.push(
+					`${gwhere}: inst="${s.inst}" is not allowed in the library; inst names an aw-inst of a unit, so write it in that unit's own aw-port-group`,
+				);
+			if (s.match != null && compileSelector(s.match, null) === null)
+				res.errors.push(`${gwhere}: bad match regex "${s.match}"`);
+		}
+	}
 }
 
 function checkUnitRefs(doc: UnitRoot, ctx: EngineCtx, res: CheckResult): void {
@@ -1236,12 +1271,13 @@ function checkContent(
 			res.warnings.push(`${where}: deps "${d}" declared but never referenced`);
 		}
 	}
-	checkPortGroups(content, res, where, tb, instIds);
+	checkPortGroups(content, ctx, res, where, tb, instIds);
 }
 
-/** Static legality of `aw-port-groups` (docs/connect/html.md §4.1). */
+/** Static legality of `aw-port-groups` (docs/connect/html.md §4.1.1). */
 function checkPortGroups(
 	content: Element,
+	ctx: EngineCtx,
 	res: CheckResult,
 	where: string,
 	tb: boolean,
@@ -1253,7 +1289,6 @@ function checkPortGroups(
 		res.errors.push(`${where}: aw-tb-mod forbids aw-port-groups (no ports)`);
 		return;
 	}
-	const seen = new Set<string>();
 	const checkSel = (el: Element, gwhere: string): boolean => {
 		const src = attr(el, "match");
 		const inst = attr(el, "inst");
@@ -1271,16 +1306,33 @@ function checkPortGroups(
 			res.errors.push(`${gwhere}: inst "${inst}" is not an aw-inst id here`);
 		return true;
 	};
+	const seen = new Set<string>();
 	for (const g of children(group, "aw-port-group")) {
-		const name = attr(g, "name");
+		const base = attr(g, "base");
+		const name = attr(g, "name") ?? base;
 		const gwhere = `${where} aw-port-group "${name ?? "?"}"`;
-		if (!name) res.errors.push(`${gwhere}: missing name`);
-		else if (seen.has(name)) res.errors.push(`${gwhere}: duplicate name`);
-		else seen.add(name);
+		if (name == null) {
+			res.errors.push(`${gwhere}: missing name (or base)`);
+			continue;
+		}
+		if (seen.has(name)) res.errors.push(`${gwhere}: duplicate name`);
+		seen.add(name);
+		// base pulls a library group in: its selectors come first, then this
+		// element's own. name= on a base renames the group in this unit.
+		if (base != null) {
+			const lib = ctx.portGroups?.get(base);
+			if (!lib) {
+				const known = [...(ctx.portGroups?.keys() ?? [])].sort();
+				res.errors.push(
+					`${gwhere}: base "${base}" is not in the port-group library${known.length ? ` (groups: ${known.join(", ")})` : " ([workspace] port_groups in autowire.toml)"}`,
+				);
+			}
+		}
 		const order = attr(g, "order");
 		if (order != null && order !== "name")
 			res.errors.push(`${gwhere}: order must be "name" (got "${order}")`);
-		let selectors = checkSel(g, gwhere) ? 1 : 0;
+		let selectors = base != null ? 1 : 0;
+		if (checkSel(g, gwhere)) selectors++;
 		for (const c of g.children ?? []) {
 			const tag = (c.tagName ?? "").toLowerCase();
 			if (tag !== "aw-port-match") {
@@ -1601,33 +1653,45 @@ interface PortGroupRule {
 	byName: boolean;
 }
 
+/** Compile a raw (match, inst) pair; null when both are absent or the regex
+ *  does not compile (check reports it). */
+function compileSelector(
+	match: string | null,
+	inst: string | null,
+): PortSelector | null {
+	if (match == null && inst == null) return null;
+	if (match == null) return { match: null, inst };
+	try {
+		return { match: new RegExp(match), inst };
+	} catch {
+		return null;
+	}
+}
+
 /** null when the element names no selector or the regex does not compile (check reports it). */
 function parseSelector(el: Element): PortSelector | null {
-	const src = attr(el, "match");
-	const inst = attr(el, "inst");
-	if (src == null && inst == null) return null;
-	let match: RegExp | null = null;
-	if (src != null) {
-		try {
-			match = new RegExp(src);
-		} catch {
-			return null;
-		}
-	}
-	return { match, inst };
+	return compileSelector(attr(el, "match"), attr(el, "inst"));
 }
 
 /**
- * Parse `aw-port-groups`. A group's own `match` / `inst` attributes are its
- * first selector; each child `aw-port-match` adds the next one in order.
+ * Resolve `aw-port-groups` in document order. A group's own `match` / `inst`
+ * attributes are its first selector; each child `aw-port-match` adds the next
+ * one. `base="X"` puts the library group X's selectors in front (check has
+ * already reported an unknown base, bad regex or `inst` in the library).
  */
-function portGroupRules(content: Element): PortGroupRule[] {
+function portGroupRules(content: Element, ctx: EngineCtx): PortGroupRule[] {
 	const group = child(content, "aw-port-groups");
 	const out: PortGroupRule[] = [];
 	for (const g of group ? children(group, "aw-port-group") : []) {
-		const name = attr(g, "name");
+		const name = attr(g, "name") ?? attr(g, "base");
 		if (!name) continue;
 		const selectors: PortSelector[] = [];
+		const base = attr(g, "base");
+		const lib = base == null ? undefined : ctx.portGroups?.get(base);
+		for (const s of lib?.selectors ?? []) {
+			const parsed = compileSelector(s.match, s.inst);
+			if (parsed) selectors.push(parsed);
+		}
 		const own = parseSelector(g);
 		if (own) selectors.push(own);
 		for (const m of children(g, "aw-port-match")) {
@@ -1635,7 +1699,10 @@ function portGroupRules(content: Element): PortGroupRule[] {
 			if (s) selectors.push(s);
 		}
 		if (selectors.length === 0) continue;
-		out.push({ name, selectors, byName: attr(g, "order") === "name" });
+		// order= here wins; a base group otherwise keeps the library's order.
+		const order = attr(g, "order");
+		const byName = order === "name" || (order == null && lib?.byName === true);
+		out.push({ name, selectors, byName });
 	}
 	return out;
 }
@@ -1653,8 +1720,9 @@ function applyPortGroups(
 	ports: PortOut[],
 	res: CheckResult,
 	where: string,
+	ctx: EngineCtx,
 ): PortOut[] {
-	const rules = portGroupRules(content);
+	const rules = portGroupRules(content, ctx);
 	if (rules.length === 0) return ports;
 	const buckets = rules.map(() => [] as { p: PortOut; sel: number }[]);
 	const rest: PortOut[] = [];
@@ -2174,7 +2242,7 @@ function elaborateMod(
 		}
 	}
 	if (!tb) {
-		const grouped = applyPortGroups(content, portsOut, res, where);
+		const grouped = applyPortGroups(content, portsOut, res, where, ctx);
 		portsOut.splice(0, portsOut.length, ...grouped);
 	}
 

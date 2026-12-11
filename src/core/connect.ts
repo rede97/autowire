@@ -9,6 +9,7 @@ import { join, resolve, sep } from "node:path";
 import { parseHTML } from "linkedom";
 import type { LeafDb, LeafModule } from "../rtl/leaf.ts";
 import type { ConnectUnit, WorkspaceConfig } from "../workspace.ts";
+import type { PortGroupDef } from "./aw.ts";
 import { parseConnectJson, parseConnectXml } from "./connectxml.ts";
 
 export interface WrapperFacts {
@@ -37,6 +38,62 @@ export interface EngineCtx {
 	unitMods: Map<string, string>; // mod name → owning unit id (top-level mods)
 	leaf: (mod: string) => LeafModule | null;
 	wrapper: (mod: string) => WrapperFacts | null;
+	/** Shared port-group library by group name; empty when none is configured. */
+	portGroups: Map<string, PortGroupDef>;
+}
+
+/** Parse the port-group library ([workspace] port_groups): one or more HTML
+ *  files, each an `<autowire>` root holding `aw-port-group` elements and
+ *  nothing executable, merged in list order. A group name used in two
+ *  files is an error: `base=` names one group, so it cannot be ambiguous.
+ *  Selector legality (regex, inst) is the engine's check; this only reports
+ *  what makes a group unidentifiable. */
+export async function loadPortGroups(
+	ws: WorkspaceConfig,
+): Promise<Map<string, PortGroupDef>> {
+	const lib = new Map<string, PortGroupDef>();
+	const owner = new Map<string, string>();
+	for (const path of ws.portGroupsHtml) {
+		if (!pathInside(ws.root, path))
+			throw new Error(`port-group library path escapes the workspace: ${path}`);
+		let text: string;
+		try {
+			text = await readFile(path, "utf8");
+		} catch {
+			throw new Error(`port-group library not found: ${path}`);
+		}
+		const { document } = parseHTML(text);
+		const root = document.querySelector("autowire");
+		if (!root)
+			throw new Error(`port-group library ${path}: no <autowire> root`);
+		for (const g of root.querySelectorAll("aw-port-group")) {
+			const name = g.getAttribute("name");
+			if (!name)
+				throw new Error(
+					`port-group library ${path}: aw-port-group without name`,
+				);
+			const from = owner.get(name);
+			if (from !== undefined)
+				throw new Error(
+					`port-group library: group "${name}" is defined in both ${from} and ${path}`,
+				);
+			owner.set(name, path);
+			const selectors: PortGroupDef["selectors"] = [];
+			const push = (el: Element): void => {
+				const match = el.getAttribute("match");
+				const inst = el.getAttribute("inst");
+				if (match !== null || inst !== null) selectors.push({ match, inst });
+			};
+			push(g);
+			for (const m of g.querySelectorAll("aw-port-match")) push(m);
+			lib.set(name, {
+				name,
+				selectors,
+				byName: g.getAttribute("order") === "name",
+			});
+		}
+	}
+	return lib;
 }
 
 export interface UnitDoc {
@@ -186,6 +243,7 @@ export async function buildEngineCtx(
 		unitMods: mods,
 		leaf,
 		wrapper: (mod) => wrappers.get(mod) ?? null,
+		portGroups: await loadPortGroups(ws),
 	};
 	const prewarm = async (_doc: Document) => {
 		// Every leaf, not only names already written in the HTML. on-init may
