@@ -61,6 +61,8 @@ export interface EngineCtx {
  *  raw; the engine compiles them, so a bad regex is reported on the library. */
 export interface PortGroupDef {
 	name: string;
+	/** Banner for units that pull the group in without their own comment=. */
+	comment: string;
 	selectors: { match: string | null; inst: string | null }[];
 	byName: boolean;
 }
@@ -1648,7 +1650,10 @@ interface PortSelector {
 
 /** One `aw-port-group`: banner + ordered selectors (earlier = higher priority). */
 interface PortGroupRule {
+	/** The group's name: what `base=` refers to and what warnings cite. */
 	name: string;
+	/** Banner printed above the group's first port (defaults to name). */
+	comment: string;
 	selectors: PortSelector[];
 	byName: boolean;
 }
@@ -1702,7 +1707,9 @@ function portGroupRules(content: Element, ctx: EngineCtx): PortGroupRule[] {
 		// order= here wins; a base group otherwise keeps the library's order.
 		const order = attr(g, "order");
 		const byName = order === "name" || (order == null && lib?.byName === true);
-		out.push({ name, selectors, byName });
+		// The banner: the element's comment=, else the library group's, else name.
+		const comment = attr(g, "comment") ?? lib?.comment ?? name;
+		out.push({ name, comment, selectors, byName });
 	}
 	return out;
 }
@@ -1764,7 +1771,7 @@ function applyPortGroups(
 			rule.byName ? (a.p.name < b.p.name ? -1 : 1) : a.sel - b.sel,
 		);
 		emit(
-			rule.name,
+			rule.comment,
 			list.map((x) => x.p),
 		);
 	}

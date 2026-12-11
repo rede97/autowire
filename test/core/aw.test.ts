@@ -756,6 +756,50 @@ describe("elaborate (render)", () => {
 			]);
 		});
 
+		test("comment= is the banner: the unit's, else the library's, else the name", () => {
+			const lib = new Map([
+				[
+					"clk_rst",
+					{
+						name: "clk_rst",
+						comment: "Clock / reset",
+						selectors: [{ match: "^clk$", inst: null }],
+						byName: false,
+					},
+				],
+				[
+					"ser",
+					{
+						name: "ser",
+						comment: "Serial",
+						selectors: [{ match: "^ser_", inst: null }],
+						byName: false,
+					},
+				],
+				[
+					"uart",
+					{
+						name: "uart",
+						comment: "UART",
+						selectors: [{ match: "^uart_", inst: null }],
+						byName: false,
+					},
+				],
+			]);
+			const doc = mod(`<aw-port-groups>
+			<aw-port-group base="clk_rst"></aw-port-group>
+			<aw-port-group base="ser" comment="Serial data"></aw-port-group>
+			<aw-port-group name="uart_rx" base="uart"></aw-port-group>
+		</aw-port-groups>`);
+			const res = elaborate(doc, ctxWith({ leaf, jtag }, { portGroups: lib }));
+			expect(res.errors).toEqual([]);
+			expect(rendered(doc).slice(0, 3)).toEqual([
+				["clk", "Clock / reset"],
+				["ser_tx", "Serial data"],
+				["uart_rx", "UART"],
+			]);
+		});
+
 		test("a base group inherits the library's order=name unless the unit sets order", () => {
 			const lib = new Map([
 				[

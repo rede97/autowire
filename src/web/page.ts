@@ -721,6 +721,7 @@ interface UnitsMeta {
 /** One group of the shared port-group library, as /api/units sends it. */
 interface PortGroupDef {
 	name: string;
+	comment: string;
 	selectors: { match: string | null; inst: string | null }[];
 	byName: boolean;
 }

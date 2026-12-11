@@ -88,6 +88,8 @@ export async function loadPortGroups(
 			for (const m of g.querySelectorAll("aw-port-match")) push(m);
 			lib.set(name, {
 				name,
+				// The banner: comment= when the rule file gives one, else the name.
+				comment: g.getAttribute("comment") ?? name,
 				selectors,
 				byName: g.getAttribute("order") === "name",
 			});

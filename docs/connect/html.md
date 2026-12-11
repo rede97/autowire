@@ -429,8 +429,10 @@ port_groups = ["sot/groups/clk.html", "sot/groups/bus.html"]
   <aw-port-group base="JTAG">
     <aw-port-match match="^tdo"></aw-port-match>
   </aw-port-group>
-  <!-- 引入并改名（组名是本模块里打印的分组注释） -->
-  <aw-port-group name="Debug" base="JTAG"></aw-port-group>
+  <!-- 引入并改注释：name 仍是本模块里的组名，comment 是端口上方打印的文字 -->
+  <aw-port-group name="Debug" base="JTAG" comment="Debug interface"></aw-port-group>
+  <!-- 原样引入，注释取库组的 comment -->
+  <aw-port-group base="UART"></aw-port-group>
   <!-- 本模块私有的组，照旧 -->
   <aw-port-group name="Local" inst="u_tap"></aw-port-group>
 </aw-port-groups>
@@ -438,7 +440,8 @@ port_groups = ["sot/groups/clk.html", "sot/groups/bus.html"]
 
 - **`base="X"`**：`X` 是库里的组名。合并后的选择器 = 库里 `X` 的选择器（保持库内顺序）+ 本元素自己的 `match` / `inst` + 子 `aw-port-match`，按这个顺序排优先级。
 - **模块里的选择器是追加，不是筛选**：`base` 元素上的 `match` / `inst`（及其 `aw-port-match`）排在库选择器**之后**，各自独立命中端口，不会用来缩小库选择器的范围。要按实例限定，就在库里只写端口名规则，把 `inst` 写在模块的 `base` 元素上，并知道它会另外带进该实例的其他端口。
-- **组名**：不写 `name` 时沿用库里的组名；写了 `name` 则在本模块里改用它（只是分组注释的文字，`base` 仍然按 `X` 查找）。
+- **组名**：不写 `name` 时沿用库里的组名；写了 `name` 则在本模块里改用它。组名是标识符，用在警告信息和 `base` 查找里，`base` 仍然按 `X` 查找。
+- **`comment`（分组注释）**：端口上方打印的 `// <comment>`。库组可以写 `comment="Clock / reset"`，把简短的 `name="clk_rst"` 和给人读的文字分开；模块的 `base` 元素上也可以写 `comment=`，覆盖库组的。优先级是模块元素上的 `comment`、库组的 `comment`、组名。没写任何 `comment` 时才用组名作注释。
 - **`order`**：`order="name"` 是唯一合法值。本元素写了 `order="name"` 就按名字排；没写则沿用库组的设置（库组是 `order="name"` 就按名字排）。库里已经按名字排的组，模块里没法改回不排序。
 - **`inst` 只能写在模块里**：`inst` 指的是某个模块自己的 `aw-inst@id`，库文件里没有实例可对照，所以库里的组**不允许**带 `inst`；需要时写在模块的 `base` 元素或其 `aw-port-match` 上。
 - 库本身由 `connect check` 检查（报在引入它的单元上）：库组的正则不合法、库组带 `inst`、库组没有任何选择器、`base` 指向库里不存在的组名，都是错误。

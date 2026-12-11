@@ -6,6 +6,8 @@
 
 - connect 新增导出端口**公共分组库**：`autowire.toml` 的 `[workspace] port_groups = ["…html", …]` 按分类列出库文件（每个文件只有 `<autowire>` 根、只含 `aw-port-group`），加载时按列表顺序合并成一个库，组名重复报错。模块用自己的 `aw-port-groups` 逐条引入：`<aw-port-group base="组名">` 原样引入，`base` 元素上的 `match` / `inst` / `aw-port-match` 追加在库选择器之后；`name=` 在本模块改名，`order="name"` 按名字排（否则沿用库组的设置）。库文件里不允许 `inst`（它指向某个模块的 `aw-inst`），由 `connect check` 报错；`base` 指向不存在的组、库组正则不合法同样报错。页面经 `GET /api/units` 读取同一份库。契约见 `docs/connect/html.md` §4.1.1、`docs/workspace/toml.md`。
 - dtsim 新增 `dtsim regr --case a,b,c`（`plan` 同样支持）：把逗号分隔的 case 当成一个普通的临时 group 来跑，组名 `temp_cases_<时间戳>`，显示在 Regression 表的 `Group` 行。成员规则与配置里的 `Group(name, members)` 相同（精确 id、基类名展开、id pattern、去重，`tools` 不匹配的 case 照常跳过）；`--case` 与 group 参数不能同时给，不存在的 case 名直接报错。结果仍写 `dt/simout/[<label>/]regression/result.txt`。见 `docs/dtsim/README.md`。
+- connect 的 `aw-port-group` 新增 `comment`：端口上方打印的分组注释。`name` 只作标识符（用在 `base=` 查找和警告里），可以写成 `name="clk_rst" comment="Clock / reset"`。库组可以写 `comment`，模块的 `base` 元素上也可以写，优先级是模块元素、库组、组名；都没写时仍用组名，原有写法不受影响。
+- **wishbone 总线配置里 APB / JTAG 主端口的例化名改变**：原来固定在总线名后加 `_apb` / `_jtag`，总线名是 `phy_apb` 时会得到 `u_phy_apb_apb`。现在用模块名去掉 `wb_` 前缀作后缀，总线名末尾的词与它重复时合并：`u_phy_apb2wb`、`u_phy_jtag_tdr`，跨时钟域那一级仍是 `u_<总线名>_cdc`。总线名与模块名无关时后缀会变长，例如 `dbg` 总线由 `u_dbg_jtag` 变为 `u_dbg_jtag_tdr`。依赖这些例化名的层次路径需要同步修改。
 
 ## [2.10.0] - 2026-12-10
 

@@ -388,7 +388,7 @@ function cdcInst(
 	connects.push(conn("m_ack", fab(m, "ack")), conn("m_rdat", fab(m, "rdat")));
 	withMeta(connects, cdcMeta(aw, tw));
 	return {
-		id: `u_${m.name}_cdc`,
+		id: masterInstId(m.name, "wb_cdc"),
 		mod: "wb_cdc",
 		params: [
 			{ name: "AW", value: String(aw) },
@@ -448,6 +448,19 @@ function wbMasterInsts(
 	];
 }
 
+/** Instance id of a master's protocol block: the bus name plus the module
+ *  name without its `wb_` prefix (u_<bus>_cdc, u_<bus>_apb2wb,
+ *  u_<bus>_jtag_tdr). When the bus name's last word starts the module name,
+ *  the two share it: phy_apb + apb2wb -> u_phy_apb2wb, phy_jtag + jtag_tdr
+ *  -> u_phy_jtag_tdr. */
+function masterInstId(bus: string, mod: string): string {
+	const tail = mod.replace(/^wb_/, "");
+	const cut = bus.lastIndexOf("_") + 1;
+	const last = bus.slice(cut);
+	const stem = tail.startsWith(last) ? bus.slice(0, cut) : `${bus}_`;
+	return `u_${stem}${tail}`;
+}
+
 function apbMasterInsts(
 	m: WbMaster,
 	aw: number,
@@ -472,7 +485,7 @@ function apbMasterInsts(
 	const mask = m.pprot?.mask ?? 0;
 	const val = m.pprot?.value ?? 0;
 	const apb: RenderInst = {
-		id: `u_${n}_apb`,
+		id: masterInstId(n, "wb_apb2wb"),
 		mod: "wb_apb2wb",
 		params: [
 			{ name: "AW", value: String(aw) },
@@ -517,7 +530,7 @@ function jtagMasterInsts(m: WbMaster, aw: number, tw: number): RenderInst[] {
 	const n = m.name;
 	const s = srcMap(m);
 	const jtag: RenderInst = {
-		id: `u_${n}_jtag`,
+		id: masterInstId(n, "wb_jtag_tdr"),
 		mod: "wb_jtag_tdr",
 		params: [{ name: "AW", value: String(aw) }],
 		connects: [

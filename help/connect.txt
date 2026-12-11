@@ -45,12 +45,14 @@ library HTML files (an <autowire> root of aw-port-group, no aw-mod), merged
 into one library by name. A unit pulls groups in one line each, in its own
 order, with <aw-port-group base="Name">: the library's selectors come first,
 then that element's own match= / inst= / aw-port-match. Those are appended
-selectors, not a filter on the library's. name= renames the group in this
-unit; order="name" (the only value) sorts by name here, else the library's
-setting applies. The library has no aw-inst, so inst= is not allowed in it:
-write it on the unit's base= element. check rejects inst= or a bad regex in
-the library and a base that is not in it; a missing file or a group name
-used twice fails the load.
+selectors, not a filter on the library's. comment= is the banner printed
+above the group's first port: the unit element's, else the library group's,
+else the name (a short identifier such as name="clk_rst"
+comment="Clock / reset"). name= only names the group here; order="name" (the
+only value) sorts by name, else the library's setting applies. The library
+has no aw-inst, so inst= is not allowed in it: write it on the unit's base=
+element. check rejects inst= or a bad regex in the library and a base that
+is not in it; a missing file or a group name used twice fails the load.
 
 aw-imports → SV import at module head (deduped).
 

@@ -335,26 +335,38 @@ c = "fw/gen/bus"
 		writeFileSync(
 			join(dir, "sot", "clk.html"),
 			`<autowire>
-				<aw-port-group name="Clock / reset" match="^clk$" order="name">
+				<aw-port-group name="clk_rst" comment="Clock / reset" match="^clk$" order="name">
 					<aw-port-match match="^rst"></aw-port-match>
 					<aw-port-match inst="u_tap"></aw-port-match>
 				</aw-port-group>
+				<aw-port-group name="scan" match="^scan_"></aw-port-group>
 			</autowire>`,
 		);
 		const cfg = await loadWorkspace(join(dir, "autowire.toml"));
 		expect(cfg.portGroupsHtml).toEqual([join(dir, "sot", "clk.html")]);
+		// comment= is the banner; a group without one is bannered by its name.
 		expect(await loadPortGroups(cfg)).toEqual(
 			new Map([
 				[
-					"Clock / reset",
+					"clk_rst",
 					{
-						name: "Clock / reset",
+						name: "clk_rst",
+						comment: "Clock / reset",
 						selectors: [
 							{ match: "^clk$", inst: null },
 							{ match: "^rst", inst: null },
 							{ match: null, inst: "u_tap" },
 						],
 						byName: true,
+					},
+				],
+				[
+					"scan",
+					{
+						name: "scan",
+						comment: "scan",
+						selectors: [{ match: "^scan_", inst: null }],
+						byName: false,
 					},
 				],
 			]),

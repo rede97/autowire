@@ -195,7 +195,7 @@ module soc_wb_bus_cfg (
 
 	wb_jtag_tdr #(
 		.AW                 (32                 )
-	) u_dbg_jtag (
+	) u_dbg_jtag_tdr (
 		.tck                (dbg_tck            ), // i
 		.trst_n             (dbg_trst_n         ), // i
 		.sel                (dbg_sel            ), // i
