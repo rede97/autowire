@@ -19,7 +19,7 @@ Execution model (docs/state/async-fsm.md §1.1, §6.3)
 
 Source (.mjs, never executed; the compiler reads the AST)
   import { FsmGroup, Fsm, FsmPort, Bundle, Input, Output, Dff, Const, Wire, Wait, Select, PushPort, PopPort,
-           Chan, Instance, Caller, Escape, SvEnum, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction }
+           Chan, Instance, Caller, Escape, SvEnum, SvStruct, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction }
          from "<rel>/.autowire/dsl/fsm/dsl.mjs";
   import { Group, Iface, pkg, Enum } from "./other.mjs"   exported names of another fsm source
   @SvEnum({ pkg: "my_pkg", name?, prefix?, width? }) export class Op { static IDLE = 0; static GO = 1; }
@@ -32,6 +32,17 @@ Source (.mjs, never executed; the compiler reads the AST)
                        members are bit indices: SV msg_pkg::K_ACTIVE is 0, RplKind.ACTIVE
                        is an 8-bit mask (1 << 0) in DSL expressions. ~ and | work on masks.
                        No typedef or name option; Output(RplKind) is plain Output(8).
+  @SvStruct({ pkg: "bus_pkg", name: "request_t" })
+  export class Request { valid = 1; op = Op; addr = 32; }
+                       One SV typedef struct packed, not a Bundle. Default name request_t.
+                       Fields are widths or earlier/imported enum or struct types, MSB first,
+                       total 1..4096 bits. Input(Request), Output(Request), Dff(Request)
+                       and PushPort(Request) each carry the complete named value.
+                       Read req.valid, req.op, saved.val.addr. Write saved.set(req),
+                       rsp.pulse({ valid: 1, op: Op.READ, addr: 0 }) or
+                       saved.set(saved.val.with({ valid: 0 })). No field assignments.
+                       Dff reset and inactive pulse are all zero. Same width alone does not
+                       make two structs interchangeable. Demo: demo/state/fsm/packet_ctl.mjs.
   One @FsmGroup class per file → plugins_dir/fsm/<Class>.sv; any @FsmPort classes
   @FsmGroup({ file: "dphy_rdi_sm" })   writes plugins_dir/fsm/dphy_rdi_sm.sv instead;
                        stems are unique per workspace, case-insensitive
@@ -47,12 +58,12 @@ Source (.mjs, never executed; the compiler reads the AST)
   @Fsm({ stateType: "my_state_e" })   state enum type in <module>_pkg, one member per line;
                        default <module>_state_e
   @Fsm({ pkg: "my_pkg", statePrefix: "SM" })   state enum, action struct and its builder
-                       go into the @SvEnum package my_pkg (declared in this file or an imported one)
+                       go into the @SvEnum / @SvStruct package my_pkg (local or imported)
                        instead of <module>_pkg; names in a shared package must be unique: give each a statePrefix
-  @Fsm({ wrap: true | "name" })   also emits module <name>_wrap (or "name"): same ports, enum
-                       ports (the state type too) as logic vectors, enum inputs cast in; for
+  @Fsm({ wrap: true | "name" })   also emits module <name>_wrap (or "name"): same ports,
+                       enum and struct ports as logic vectors, typed inputs cast in; for
                        the connector, which reads logic ports only
-  File order: @SvEnum packages, every <module>_pkg, the modules, then the _wrap modules
+  File order: type packages, every <module>_pkg, the modules, then the _wrap modules
   Control signals: normalized packed struct action (<module>_action_t), constructed from
                        (state_val, state_next, state_move) by <module>_build_action:
                        action.enter.<MEMBER> entering a state, action.leave.<MEMBER> leaving a state,
@@ -71,6 +82,7 @@ Source (.mjs, never executed; the compiler reads the AST)
                        changes just bit 8. with takes 0/1 literals; without({ armed: 1 })
                        clears bit 0. These are expressions, not extra writes or states.
     s = PushPort(N) / q = PopPort(N)    <name>_vld / _rdy / _data
+    PushPort(Request) / PopPort(Request)   single <name>_data of type bus_pkg::request_t
     PushPort({ addr: 8, we: 1 })        record message: <name>_addr / _we; {} is a bare token
                        data that varies by waiting state: comb_<name> case (state_val) sets
                        {vld, plain fields} = {1'b1, ...}; an enum field is assigned on its own
@@ -127,7 +139,8 @@ Logic
     Select(1, { cond_a: v0, cond_b: v1 }, d) (or ALWAYS_1): priority if / else if / else over
     1-bit condition names (X/Z falls through, never unique case (1'b1))
   No arithmetic: declare SV functions with SvPackage("pkg", { f: SvFunction({ args: { a: 8 }, ret: 8 }) })
-    and call pkg.f(x); the user package is compiled before the generated .sv
+    and call pkg.f(x); args and ret can also name enum or struct types. Compile type packages
+    before the user package, then the modules that call it. Use split = true if needed.
   @FsmPort class: constructor(n) { this.f = Output(n); ... }; sync methods hold actions,
     async methods are inlined like sub-FSMs, `m(a) { return expr; }` works in expressions
   Trap state: await Wait(ALWAYS_0); unconditional one-cycle delay: await Wait(ALWAYS_1)

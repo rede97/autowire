@@ -8,9 +8,9 @@ import type {
 	Action,
 	BorderDef,
 	DriveRef,
-	EnumType,
 	Fsm,
 	HsPort,
+	NamedType,
 	State,
 	Sv,
 	TargetRow,
@@ -20,12 +20,17 @@ import type {
 } from "./model.ts";
 import { FsmError } from "./source.ts";
 
-/** SV type of an @SvEnum value (§2.8). */
-const enumText = (t: EnumType) => `${t.pkg}::${t.name}`;
+const logic = (w: number) => (w === 1 ? "logic" : `logic [${w - 1}:0]`);
 
-/** An and-or select is plain bits: cast it back when the target is an enum. */
+/** Only a typedef in the same package can use an unqualified type name. */
+function typeText(t: Ty, pkg?: string): string {
+	const d = t.dtype;
+	if (!d) return logic(t.width);
+	return d.pkg === pkg ? d.name : `${d.pkg}::${d.name}`;
+}
+
 const castTo = (t: Ty, expr: string) =>
-	t.enum ? `${enumText(t.enum)}'(${expr})` : expr;
+	t.dtype ? `${typeText(t)}'(${expr})` : expr;
 
 type St =
 	| { k: "asg"; lhs: string; rhs: string }
@@ -78,7 +83,6 @@ function above(c?: string): string[] {
 	return out;
 }
 
-const range = (w: number) => (w === 1 ? "" : `[${w - 1}:0]`);
 const ors = (sigs: string[]) => [...new Set(sigs)].join(" | ");
 const paren = (s: string) => (/[ ]/.test(s) ? `(${s})` : s);
 
@@ -116,11 +120,14 @@ function ffBlock(
 	return out;
 }
 
-/** Constant `v` of type `t`: the enum member with that value, else a sized literal (cast). */
+/** Struct resets and inactive values are always all-zero. Prefer a named enum member. */
 function constOf(t: Ty, v: bigint): string {
-	if (!t.enum) return svText(lit(t.width, v));
-	const m = [...t.enum.members.values()].find((x) => x.value === v);
-	return m ? `${t.enum.pkg}::${m.sv}` : castTo(t, svText(lit(t.width, v)));
+	const d = t.dtype;
+	if (d?.kind === "struct") return castTo(t, "'0");
+	if (d)
+		for (const m of d.members.values())
+			if (m.value === v) return `${d.pkg}::${m.sv}`;
+	return castTo(t, svText(lit(t.width, v)));
 }
 
 /** Project actions away before reducing identical state decisions. Shared Escape
@@ -444,8 +451,8 @@ function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 				(x): Drv => ({ k: "asg", lhs: x.lhs, rhs: x.vals[0] as string }),
 			),
 		];
-	const plain = fields.filter((x) => !x.m.enum);
-	const enums = fields.filter((x) => x.m.enum);
+	const plain = fields.filter((x) => !x.m.dtype);
+	const typed = fields.filter((x) => x.m.dtype);
 	const lhs = [`${p.name}_vld`, ...plain.map((x) => x.lhs)];
 	const cat = (xs: string[]) =>
 		xs.length === 1 ? xs[0] : `{${xs.join(", ")}}`;
@@ -473,7 +480,7 @@ function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 						}),
 					)
 				: [{ lhs: `${cat(lhs)}`, op: "=", rhs: `${cat(rhs(i))}` } as Asg]),
-			...enums.map((x): Asg => ({ lhs: x.lhs, op: "=", rhs: `${x.vals[i]}` })),
+			...typed.map((x): Asg => ({ lhs: x.lhs, op: "=", rhs: `${x.vals[i]}` })),
 		];
 		const label = `${(p.sites[i] as HsPort["sites"][number]).state.member}:`;
 		const one = `      ${label.padEnd(kw)} ${s.length === 1 ? asgText(s[0] as Asg) : `begin ${s.map(asgText).join(" ")} end`}`;
@@ -493,7 +500,7 @@ function hsDrivers(p: HsPort, esc: Map<string, string>): Drv[] {
 				...(wide
 					? lhs.map((l) => `    ${l.padEnd(lw)} = '0;`)
 					: [`    ${cat(lhs)} = '0;`]),
-				...enums.map((x) => `    ${x.lhs} = ${constOf(x.m, 0n)};`),
+				...typed.map((x) => `    ${x.lhs} = ${constOf(x.m, 0n)};`),
 				"    case (state_val)",
 				...p.sites.flatMap((_, i) => row(i)),
 				`      ${"default:".padEnd(kw)} ;`,
@@ -521,9 +528,9 @@ function drivers(f: Fsm, esc: Map<string, string>): string[] {
 				const val =
 					v.k === "tern" || v.k === "sel" ? `(${svText(v)})` : svText(v);
 				const rhs =
-					p.width === 1 && !p.enum && val === "1'b1"
+					p.width === 1 && !p.dtype && val === "1'b1"
 						? en
-						: p.width === 1 && !p.enum
+						: p.width === 1 && !p.dtype
 							? `${paren(en)} & ${paren(val)}`
 							: `${paren(en)} ? ${val} : ${constOf(p, 0n)}`;
 				items.push({ k: "asg", lhs: p.name, rhs, c });
@@ -979,14 +986,8 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		"(",
 	];
 	const ports = portList(f);
-	printPorts(out, ports, (t, rw) =>
-		t === "state"
-			? st
-			: t === "action"
-				? actionType
-				: t.enum
-					? enumText(t.enum)
-					: `logic${rw > 0 ? ` ${range(t.width).padEnd(rw)}` : ""}`,
+	printPorts(out, ports, (t) =>
+		t === "state" ? st : t === "action" ? actionType : typeText(t),
 	);
 	const one: Ty = { width: 1 };
 	const data: [Ty, string][] = [
@@ -1000,15 +1001,14 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 	];
 	const esc = escWires(f);
 	const narrow = [
-		...data.filter(([t]) => t.width === 1 && !t.enum).map(([, name]) => name),
+		...data.filter(([t]) => t.width === 1 && !t.dtype).map(([, name]) => name),
 		...esc.values(),
 		...(needMove ? ["state_move"] : []),
 	];
 	const decls: [string, string[]][] = [[st, ["state_val", "state_next"]]];
 	if (narrow.length > 0) decls.push(["logic", narrow]);
 	for (const [t, name] of data)
-		if (t.enum) decls.push([enumText(t.enum), [name]]);
-		else if (t.width > 1) decls.push([`logic ${range(t.width)}`, [name]]);
+		if (t.dtype || t.width > 1) decls.push([typeText(t), [name]]);
 	const tw = Math.max(...decls.map(([t]) => t.length));
 	for (const [t, list] of decls)
 		out.push(...declLines(`  ${t.padEnd(tw)} `, list));
@@ -1108,7 +1108,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 		out.push(`  ${inst.module} ${inst.name} (`, "    .clk, .rst_n,");
 		for (const [i, [p, e]] of inst.conn.entries())
 			out.push(
-				`    .${p.padEnd(w)} (${e})${i + 1 < inst.conn.length ? "," : ""}`,
+				`    .${p.padEnd(w)} (${typeof e === "string" ? e : svText(e)})${i + 1 < inst.conn.length ? "," : ""}`,
 			);
 		out.push("  );", "");
 	}
@@ -1188,33 +1188,24 @@ function portList(f: Fsm): PortRow[] {
 	return ports;
 }
 
-/** Port declarations and `);`. `typeOf` gets the widest plain-logic range text width. */
+/** Port declarations and `);`. */
 function printPorts(
 	out: string[],
 	ports: PortRow[],
-	typeOf: (t: PortTy, rw: number) => string,
+	typeOf: (t: PortTy) => string,
 ) {
-	const plain = (t: PortTy) =>
-		t === "state" || t === "action" || t.enum ? undefined : t.width;
-	const rw = Math.max(
-		...ports.map(([, t]) => {
-			const w = plain(t);
-			return w === undefined ? 0 : range(w).length;
-		}),
-	);
-	const pw = Math.max(...ports.map(([, t]) => typeOf(t, rw).length));
+	const pw = Math.max(...ports.map(([, t]) => typeOf(t).length));
 	for (const [i, [dir, t, name, group]] of ports.entries()) {
 		for (const g of group ?? []) out.push(g === "" ? "  //" : `  // ${g}`);
 		out.push(
-			`  ${dir.padEnd(6)} ${typeOf(t, rw).padEnd(pw)} ${name}${i + 1 < ports.length ? "," : ""}`,
+			`  ${dir.padEnd(6)} ${typeOf(t).padEnd(pw)} ${name}${i + 1 < ports.length ? "," : ""}`,
 		);
 	}
 	out.push(");");
 }
 
-/** `@Fsm({ wrap })`: the same ports, every enum (the state type too) and the action struct
- *  as a logic vector, for tools that read plain logic ports only. Enum inputs are cast on
- *  the way in. */
+/** `@Fsm({ wrap })`: expose every port as plain logic. Cast inputs back to
+ *  their declared enum or packed struct type on the way in. */
 function emitWrap(
 	f: Fsm,
 	name: string,
@@ -1222,24 +1213,16 @@ function emitWrap(
 	bits: number,
 	actionBits: number,
 ): string[] {
-	const width = (t: PortTy) =>
-		t === "state"
-			? bits
-			: t === "action"
-				? actionBits
-				: t.enum
-					? t.enum.width
-					: t.width;
+	const hasStruct = ports.some(
+		([, t]) => typeof t !== "string" && t.dtype?.kind === "struct",
+	);
 	const out = [
-		`// ${name}: ${f.name} with its enum ports as logic vectors.`,
+		`// ${name}: ${f.name} with its ${hasStruct ? "typed" : "enum"} ports as logic vectors.`,
 		`module ${name}`,
 		"(",
 	];
-	const rw = Math.max(...ports.map(([, t]) => range(width(t)).length));
-	printPorts(
-		out,
-		ports,
-		(t) => `logic${rw > 0 ? ` ${range(width(t)).padEnd(rw)}` : ""}`,
+	printPorts(out, ports, (t) =>
+		logic(t === "state" ? bits : t === "action" ? actionBits : t.width),
 	);
 	const conn = ports.slice(2);
 	const w = Math.max(...conn.map(([, , n]) => n.length));
@@ -1265,11 +1248,45 @@ function packageNames(pkg: string) {
 	};
 }
 
-/** A group's SV files and the package parts it hands to @SvEnum packages of other files.
+/** Keep declaration order within each package. A later struct can make an
+ *  earlier package depend on a later one, even though all fields refer back. */
+function orderedPackages(types: NamedType[]) {
+	const groups = new Map<string, NamedType[]>();
+	for (const t of types) {
+		const group = groups.get(t.pkg);
+		if (group) group.push(t);
+		else groups.set(t.pkg, [t]);
+	}
+	const ordered = new Map<string, NamedType[]>();
+	const path = new Set<string>();
+	const visit = (pkg: string) => {
+		const group = groups.get(pkg);
+		if (!group || ordered.has(pkg)) return; // Imported or already emitted.
+		path.add(pkg);
+		for (const t of group) {
+			if (t.kind !== "struct") continue;
+			for (const { dtype } of t.fields.values()) {
+				if (!dtype || dtype.pkg === pkg) continue;
+				if (path.has(dtype.pkg))
+					t.src.fail(
+						t.node,
+						`package dependency cycle: ${[...path, dtype.pkg].join(" → ")}`,
+					);
+				visit(dtype.pkg);
+			}
+		}
+		path.delete(pkg);
+		ordered.set(pkg, group);
+	};
+	for (const pkg of groups.keys()) visit(pkg);
+	return ordered;
+}
+
+/** A group's SV files and the package parts it hands to packages of other files.
  *  One file `stem` by default; with `split` one file per module (its package, module and
- *  wrapper), and `stem` keeps the group's own @SvEnum packages, if any. */
+ *  wrapper), and `stem` keeps the group's own type packages, if any. */
 export function emitGroup(
-	g: { name: string; comment: string[]; fsms: Fsm[]; enums: EnumType[] },
+	g: { name: string; comment: string[]; fsms: Fsm[]; types: NamedType[] },
 	file: string,
 	stem: string,
 	inbound: PkgPart[] = [],
@@ -1282,27 +1299,40 @@ export function emitGroup(
 	if (g.comment.length > 0)
 		head.push(...g.comment.map((l) => (l === "" ? "//" : `// ${l}`)), "");
 	const out: string[] = [];
-	const fsms = g.fsms.map(emitFsm);
-	const own = new Set(g.enums.map((t) => t.pkg));
-	const shared = [
-		...fsms.map((p) => p.part).filter((p) => own.has(p.pkg)),
-		...inbound,
-	];
-	for (const p of own) {
-		const enums = g.enums.filter((x) => x.pkg === p);
+	const own = orderedPackages(g.types);
+	const shared: PkgPart[] = [];
+	const outbound: PkgPart[] = [];
+	const fsms = g.fsms.map((f) => {
+		const { part, mod, wrap } = emitFsm(f);
+		let local: PkgPart | undefined;
+		if (own.has(part.pkg)) shared.push(part);
+		else if (f.options.pkg) outbound.push(part);
+		else local = part;
+		return { name: f.name, local, mod, wrap };
+	});
+	shared.push(...inbound);
+	for (const [p, types] of own) {
 		const parts = shared.filter((x) => x.pkg === p);
 		const claim = packageNames(p);
-		for (const t of enums) {
+		out.push(`package ${p};`);
+		types.forEach((t, j) => {
+			if (j > 0) out.push("");
+			out.push(...t.comment.map((l) => (l === "" ? "  //" : `  // ${l}`)));
+			if (t.kind === "struct") {
+				claim(t.name, `@SvStruct ${t.name}`);
+				const fields = Array.from(t.fields, ([name, field]) => ({
+					name,
+					type: typeText(field, p),
+				}));
+				const w = Math.max(...fields.map((x) => x.type.length));
+				out.push("  typedef struct packed {");
+				for (const x of fields) out.push(`    ${x.type.padEnd(w)} ${x.name};`);
+				out.push(`  } ${t.name};`);
+				return;
+			}
 			const owner = `@SvEnum ${t.onehot ? t.cls : t.name}`;
 			if (!t.onehot) claim(t.name, owner);
 			for (const m of t.members.values()) claim(m.sv, owner);
-		}
-		for (const x of parts) for (const n of x.names) claim(n, x.from);
-		out.push(`package ${p};`);
-		enums.forEach((t, j) => {
-			// Enums are separated by a blank line; the class doc comment leads each.
-			if (j > 0) out.push("");
-			out.push(...t.comment.map((l) => (l === "" ? "  //" : `  // ${l}`)));
 			if (t.onehot) {
 				for (const m of t.members.values())
 					out.push(`  localparam int unsigned ${m.sv} = ${m.value};`);
@@ -1316,13 +1346,14 @@ export function emitGroup(
 				);
 			out.push(`  } ${t.name};`);
 		});
-		for (const x of parts)
+		for (const x of parts) {
+			for (const n of x.names) claim(n, x.from);
 			out.push("", `  // ${x.from}: state enum and action struct`, ...x.types);
+		}
 		out.push("endpackage", "");
 	}
 	// Packages first (every module's types are declared before any module),
 	// then the state machines, then their logic-port wrappers.
-	const local = (p: PkgPart) => p.pkg === `${p.from}_pkg` && !own.has(p.pkg);
 	const pkgBlock = (p: PkgPart) => {
 		const claim = packageNames(p.pkg);
 		for (const name of p.names) claim(name, p.from);
@@ -1341,10 +1372,10 @@ export function emitGroup(
 		? [
 				...(own.size > 0 ? [{ stem, sv: text([], out) }] : []),
 				...fsms.map((p) => ({
-					stem: p.part.from,
+					stem: p.name,
 					sv: text(
 						[
-							...(local(p.part) ? [pkgBlock(p.part)] : []),
+							...(p.local ? [pkgBlock(p.local)] : []),
 							p.mod,
 							...(p.wrap.length > 0 ? [p.wrap] : []),
 						],
@@ -1357,7 +1388,7 @@ export function emitGroup(
 					stem,
 					sv: text(
 						[
-							...fsms.filter((p) => local(p.part)).map((p) => pkgBlock(p.part)),
+							...fsms.flatMap((p) => (p.local ? [pkgBlock(p.local)] : [])),
 							...fsms.map((p) => p.mod),
 							...fsms.flatMap((p) => (p.wrap.length > 0 ? [p.wrap] : [])),
 						],
@@ -1365,8 +1396,5 @@ export function emitGroup(
 					),
 				},
 			];
-	const outbound = fsms
-		.map((p) => p.part)
-		.filter((p) => !own.has(p.pkg) && !local(p));
 	return { files, outbound };
 }

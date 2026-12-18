@@ -384,15 +384,15 @@ endmodule
 
 规则：
 
-- `SvPackage(...)` 必须是模块顶层的 `const`（在 class 之外），参数是字面量。`args` 按声明顺序对应 SV 形参，值是位宽；`ret` 是返回值位宽。
-- 调用结果是一个普通信号，位宽为 `ret`，可以参与 §2.1 的运算、`Wait`、分支条件、`Dff.set` 和 `push` 的数据。实参只能是信号或数字字面量；字面量取对应形参的位宽。
+- `SvPackage(...)` 必须是模块顶层的 `const`（在 class 之外），参数是字面量。`args` 按声明顺序对应 SV 形参；形参和 `ret` 都可以是位宽或已经声明、导入的 `@SvEnum` / `@SvStruct` 类型，例如 `SvFunction({ args: { req: Packet }, ret: Header })`。
+- 调用结果是 `ret` 类型的组合信号；结构体结果用 `.字段` 读取（§2.10）。普通数字字面量取对应形参的位宽，不能替代命名类型。
 - 实参个数和位宽在编译期检查（§8.3）。签名与 package 源码是否一致，DSL 不检查：RtlIndex 只按名字记录 package（[hdxml/module-info.md](../hdxml/module-info.md) B-5），不含函数签名；不一致由 SV 编译器（Verilator 等）报错。见 §10。
 - 生成的 SV 一律用作用域调用 `pkg::fn(...)`，不写 `import pkg::*`，避免与状态 enum 成员重名。
 - 相同函数加相同实参只生成一根线（`fn_<函数名>_<序号>`），被条件和动作共用。即使写成 `const below = Wire(num_pkg.lt_s8(err, limit))`，`below` 也只在 DSL 里作别名，SV 直接用 `fn_lt_s8_0`，不再另接一根 `below`。
 - 组合线声明不是动作，可以写在第一个 `await` 之前（§2.4）。
 - 用户函数必须是 `function automatic`、纯组合、无副作用，作者负责。它的输入只能是信号，主状态不是信号，传不进去，所以 §6.5 的状态机识别条件不受影响。
 - **跨文件共用（决定）**：`export const dump_pkg = SvPackage(...)` 之后，别的 fsm 源文件用 `import { dump_pkg } from "./dump_check.mjs"` 直接使用，不必重复声明（§2.7）。
-- 用户 package 是分析与仿真 filelist 的输入，必须排在生成的 `.sv` 之前编译。
+- 分析与仿真 filelist 的顺序是：定义所用类型的 package → 用户函数 package → 调用函数的模块。类型和调用者同源时用 `split = true`（§11）拆开。
 
 ### 2.4 绑定：`const` 与 `let`
 
@@ -630,10 +630,11 @@ fsm 源文件除了 import DSL 内建名字，还可以 import 别的 fsm 源文
 | `export const Sideband = Bundle({...})` | 在参数列表里写 `sbmsg = Sideband`（§2.9） |
 | `export class C` 带 `@FsmPort` | 当作本文件的接口用（§2.6） |
 | `export class E` 带 `@SvEnum` | 当作本文件的枚举类型用（§2.8）；SV package 仍在声明它的文件里生成 |
+| `export class T` 带 `@SvStruct` | 使用声明文件的 `typedef struct packed`，包括嵌套字段（§2.10）；改名导入不改变类型 |
 | `export class G` 带 `@FsmGroup` | `await G.sub({...})` 平铺展开它的子状态机（§5），`Instance(G.fsm, {...})` 例化它的顶层状态机（§5.3） |
 
 - import 路径相对源文件，以 `.mjs` 结尾；循环 import 编译期报错。
-- 被 `Instance` 例化的组、被 import 了 `@SvEnum` 的文件，都必须也是 `autowire.toml` 里的 `[fsm.<id>]`，它的 `.sv` 才会生成；只被 import 来平铺展开或取用户 package 的文件不需要登记。
+- 被 `Instance` 例化的组、提供 `@SvEnum` / `@SvStruct` 类型的源文件，都必须登记为 `[fsm.<id>]`，它的 `.sv` 才会生成；只被 import 来平铺展开或取用户 package 的文件不需要登记。只放类型的文件也要有一个空的 `@FsmGroup`。
 - 导出的 `@FsmGroup` 可以没有 `@Fsm` 方法（只放子状态机的库），它里面没被调用的子状态机也不报错。
 
 ### 2.8 枚举类型：`@SvEnum`
@@ -876,6 +877,47 @@ const Sideband = Bundle({
 ```
 
 在主状态机、子状态机的参数列表各写一行 `sbmsg = Sideband,`，调用时写 `await this.respond({ sbmsg })`。在方法内用 `sbmsg.rpl.pulse(...)` 等访问字段。`Input`、`Output`、`Dff`、`PushPort`、`PopPort` 按声明顺序展开，不能嵌套 Bundle。以上端口为 `sbmsg_tx_vld`、`sbmsg_tx_rdy`、`sbmsg_tx_data`、`sbmsg_rpl`、`sbmsg_req_clr`。迁移时用原端口名的公共前缀作为参数名；生成的 SV 不使用 `interface` 或 `struct` 端口。需要附带方法时仍用 `@FsmPort`。
+
+### 2.10 结构体信号：`@SvStruct`
+
+`Bundle` 把多个端口一起传参，各自可以有不同方向；`@SvStruct` 声明的是**一个有类型的值**。例如 [packet_ctl.mjs](../../demo/state/fsm/packet_ctl.mjs) 中，`Op` 是 2 位枚举：
+
+```js
+@SvStruct({ pkg: "packet_pkg" })
+export class Header {
+  op = Op;
+  tag = 5;
+}
+
+@SvStruct({ pkg: "packet_pkg", name: "packet_t" })
+export class Packet {
+  valid = 1;
+  header = Header;
+  data = 8;
+}
+```
+
+同一个 `packet_pkg` 内生成：
+
+```systemverilog
+typedef struct packed {
+  op_e        op;
+  logic [4:0] tag;
+} header_t;
+
+typedef struct packed {
+  logic       valid;
+  header_t    header;
+  logic [7:0] data;
+} packet_t;
+```
+
+- `pkg` 必填，`name` 缺省为 class 名转小写下划线加 `_t`。非 `static` 字段按书写顺序从高位到低位排列，等号右边是位宽或此前已声明、导入的类型，不是初值。总宽度为 1…4096 位；不允许重复字段、空结构、递归或前向引用。one-hot 类型作为普通向量。
+- `req = Input(Packet)` 对应 `input packet_pkg::packet_t req`。读 `req.valid`、`req.header.op`、`req.data.bits(7, 4)`；`held = Dff(Packet)` 从 `held.val.header.tag` 读。`Wire` 保留字段类型。比较、`?:` 和 `Select` 的结构体值必须是同一声明的类型；位运算或等待请先取普通字段。不能把同宽向量或另一份相同布局的声明当成 `Packet`。
+- 整体写 `held.set(req)`，或 `rsp.pulse({ valid: 1, header: { op: Op.ACK, tag: 0 }, data: 0 })`。对象字面量从目标取得类型，字段要给齐、不能重复，生成时按声明顺序打包。更新部分字段用 `held.set(held.val.with({ valid: 0 }))`，其余字段取旧值。`.with` 只构造新值，不写寄存器，不额外占拍。不能给 `.val` 或输出的字段直接赋值。
+- `Dff(Packet)` 复位为全零，只能显式指定 `reset: 0`；外置寄存器由外部复位。`Output(Packet)` 没有 `pulse` 时也为全零。设计协议时须考虑全零是否为合法编码。
+- `PushPort(Packet)` / `PopPort(Packet)` 和 `Chan(Packet)` 的有效载荷是一根 `packet_pkg::packet_t` 类型的 `<name>_data`。`PushPort({ pkt: Packet, last: 1 })` 仍是两根消息线 `<name>_pkt`、`<name>_last`。`pop()` 的结果可直接读字段，仍只在紧随握手的段内有效。
+- `wrap: true` 的封装端口 `req` 是 `logic [15:0]`：`valid` 在 `[15]`，`header.op` 在 `[14:13]`，`header.tag` 在 `[12:8]`，`data` 在 `[7:0]`。连线器例化 `_wrap`；原模块和使用同一个 package 的手写 SV 保留结构体类型。
 
 ## 3. 状态与节拍
 
@@ -3853,11 +3895,11 @@ state.next = 目标状态
 | `exportState` | `true` | 模块多出输出口 `state_set_o` / `state_next_o` / `state_val_o`，类型是该状态机的状态类型（DFF 接口形状，三个都是输出），端口组标题为 `// exportState` |
 | `exportAction` | `true` | 模块多出输出口 `action_o`，类型是 `<模块名>_action_t`（`assign action_o = action;`），端口组标题为 `// exportAction`。导出后 `enter` / `leave` 对每个状态都有一位（不导出时只含内部动作用到的状态），外部按状态名取 `action_o.enter.<S>` / `action_o.leave.<S>` 不会因为改动 DSL 动作而消失；`move`（`<A>_to_<B>` / `keep_<S>`）和 `border` 的成员只在内部动作用到时存在，外部不要依赖。`wrap` 里它是同宽的 `logic` 向量，成员按 struct 声明顺序从高位排起。缺省不导出 |
 | `stateType` | SV 类型名字符串 | 状态 enum 的类型名，缺省 `<模块名>_state_e`；它与成员一起放在状态机的 package 里（见 `pkg`） |
-| `pkg` | `@SvEnum` package 名字符串 | 状态 enum、`action` 各部分的 struct、`<模块名>_action_t` 和 `<模块名>_build_action` 放进这个 package，不生成 `<模块名>_pkg`，模块改为 `import <pkg>::*`。缺省（不写）时仍是同一个 `.sv` 里的 `<模块名>_pkg`。这个 package 必须由本文件或它 import 的文件用 `@SvEnum` 声明；类型写在那个文件的 package 里，排在 `@SvEnum` 之后，每台状态机前有一行 `// <模块名>: state enum and action struct`。package 里的名字（枚举成员、类型名）重名时报错，所以几台状态机共用一个 package 时各写一个 `statePrefix`。`plugin fsm run --only <id>` 仍编译全部源，并重写被它写入类型的那个文件 |
+| `pkg` | `@SvEnum` / `@SvStruct` package 名字符串 | 状态 enum、`action` 各部分的 struct、`<模块名>_action_t` 和 `<模块名>_build_action` 放进这个 package，不生成 `<模块名>_pkg`，模块改为 `import <pkg>::*`。缺省（不写）时仍是同一个 `.sv` 里的 `<模块名>_pkg`。这个 package 必须由本文件或它 import 的文件声明；状态类型排在作者声明的类型之后，每台状态机前有一行 `// <模块名>: state enum and action struct`。package 里的名字（枚举成员、类型名）重名时报错，所以几台状态机共用一个 package 时各写一个 `statePrefix`。`plugin fsm run --only <id>` 仍编译全部源，并重写被它写入类型的那个文件 |
 | `stateValues` | enum 成员名 → 数值 | 逐个写出数值，位宽同 `"binary"`。必须列全全部状态、互不相同、放得进 W 位，与 `stateEncoding` 互斥，由检查器检查 |
-| `wrap` | `true` 或模块名字符串 | 多生成一个封装模块（`true` 时名为 `<模块名>_wrap`）：端口名、方向、顺序和分组与原模块相同，`@SvEnum` 类型和状态类型的端口都改成同宽的 `logic [W-1:0]`；内部只例化原模块（`u_<模块名>`），enum 输入用 `pkg::name'(x)` 转回枚举，输出直接连。给只认 `logic` 端口的工具（目前的连线器）用，原模块不变，EDA 照旧从原模块识别状态机。封装模块名与组里其他模块重名时报错 |
+| `wrap` | `true` 或模块名字符串 | 多生成一个封装模块（`true` 时名为 `<模块名>_wrap`）：端口名、方向、顺序和分组与原模块相同，枚举和 packed struct 端口都改成同宽的 `logic` 向量；内部只例化原模块（`u_<模块名>`），输入用 `pkg::name'(x)` 转回原类型，输出直接连。给只认 `logic` 端口的工具（目前的连线器）用，原模块不变，EDA 照旧从原模块识别状态机。封装模块名与组里其他模块重名时报错 |
 
-**文件内顺序（决定）**：先是 `@SvEnum` 的 package，再是组里每个状态机的 `<模块名>_pkg`，然后是各 `module`，最后是各 `_wrap` 封装模块；每类按方法在 class 里出现的顺序。文档示例按模块成对给出 package 和 module，内容与生成文件中对应的段相同。
+**文件内顺序（决定）**：先按依赖顺序生成 `@SvEnum` / `@SvStruct` 的 package（禁止包间循环），再是组里每个状态机的 `<模块名>_pkg`，然后是各 `module`，最后是各 `_wrap` 封装模块；每类按方法在 class 里出现的顺序。文档示例按模块成对给出 package 和 module，内容与生成文件中对应的段相同。
 
 DSL（前缀加 one-hot）：
 
@@ -4517,7 +4559,7 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 ## 10. 开放问题
 
 1. 计数循环：外部计数器的标准写法是否要做成内建（例如 `Counter(N)`，带 `clear` / `inc` 脉冲和 `done` 条件），还是留给用户（§3.6）。现在的写法是私有 `Dff` 加用户函数（§5.2 的 `inc7`），或写成 `@FsmPort` 接口。
-2. 用户函数签名与 package 源码的一致性：现在只靠 SV 编译器报错（§2.3）。若 hdxml 将来在 RtlIndex 里记录 package 函数签名，检查器可以改为对照检查，`SvFunction` 的位宽也可以省略。另外，形参或返回值是 packed struct 等用户类型时怎么声明未定。
+2. 用户函数签名与 package 源码的一致性：现在只靠 SV 编译器报错（§2.3）。若 hdxml 将来在 RtlIndex 里记录 package 函数签名，检查器可以改为对照检查，`SvFunction` 的签名也可以省略。
 3. 互斥的平铺调用之间复用私有寄存器（§5.1）：如何证明互斥（同一状态机内的顺序调用可证），以及复用后的复位语义。带缓存的 `Chan(N, { depth })`（生成一个 FIFO）也在这里。
 4. 端口寄存器选项的 API（§6.4）。
 5. 软件怎么拿到状态成员值或 `stateValues`（随 regfile 的 C / UVM 导出，或由本编译器单独导出头文件）（§6.5）。
@@ -4538,7 +4580,7 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 | 命令 | `plugin fsm run`，与 `plugin wishbone run` 同为类型 A 插件；`--force` 全部重写，缺省增量写（[cli.md](../cli.md)） |
 | 编译失败 | 写入前先编译全部 `[fsm.<id>]`，包括 `--only` 未选中的源。未读输入、未使用的组合线等都是错误，退出码为 1，明确提示未写入 RTL。原有 `.sv` 可能已过期；修复后重新生成，再运行分析或仿真。`--force` 不绕过检查。 |
 | 输出 | `plugins_dir/fsm/<class 名>.sv`（一个 `@FsmGroup` 一个文件），没有共用的模板文件；按 [workspace/toml.md](../workspace/toml.md) 只写 `plugins_dir/<plugin-id>/`。这些文件是分析输入叶子，进分析 filelist |
-| DSL 入口 | `[fsm.<id>] mjs = "<相对工作区的 .mjs>"`，可选 `dir = "<相对工作区的目录>"`（只改这个源的输出目录，缺省 `[plugins.fsm] dir`）与 `split = true`：每个模块（连同它的 `<模块名>_pkg` 和 `_wrap`）写成 `<模块名>.sv`，文件头和组注释每个文件一份，组自己的 `@SvEnum` package 仍写在 `<file>.sv`（没有时不生成）；缺省一个组一个文件。所有输出文件名在工作区内不区分大小写唯一；两个源定义同名 class 报错 |
+| DSL 入口 | `[fsm.<id>] mjs = "<相对工作区的 .mjs>"`，可选 `dir = "<相对工作区的目录>"`（只改这个源的输出目录，缺省 `[plugins.fsm] dir`）与 `split = true`：每个模块（连同它的 `<模块名>_pkg` 和 `_wrap`）写成 `<模块名>.sv`，文件头和组注释每个文件一份，组自己的 `@SvEnum` / `@SvStruct` package 仍写在 `<file>.sv`（没有时不生成）；缺省一个组一个文件。所有输出文件名在工作区内不区分大小写唯一；两个源定义同名 class 报错 |
 | import 路径 | 内建名从 `.autowire/dsl/fsm/dsl.mjs` 导入，与 wishbone 一样由 `src/cli/pack.ts` 打包、每次 `plugin fsm run` 重新物化（自愈缓存）；`dsl.mjs` 只含空实现，另带 `dsl.d.ts` 给编辑器补全 |
 | 解析器 | `@babel/parser` 写死版本，懒加载（§8.2） |
 | 生成物登记 | 输出目录加进 `AGENTS.md` 的「Generated and MUST NOT be hand-edited」清单 |

@@ -413,7 +413,7 @@ const files: [string, string, Record<string, string>, string][] = [
 			"while (true) { S: await Wait(go & (i === Op.A)); o.pulse(Op.B); }",
 		).replace("@Fsm\n", '@Fsm({ pkg: "nope_pkg" })\n'),
 		{},
-		"pkg nope_pkg is not an @SvEnum package of this file or one it imports",
+		"pkg nope_pkg is not a type package of this file or one it imports",
 	],
 	[
 		"number into an enum output",
@@ -497,7 +497,7 @@ const files: [string, string, Record<string, string>, string][] = [
 		"import of a name the file does not export",
 		`import { Nope } from "./lib.mjs";\n@FsmGroup\nclass G {\n${fsm("while (true) { S: await Wait(go & b); x.pulse(); d.set(1); }")}\n}\n`,
 		{ "lib.mjs": 'export const pkg = SvPackage("p", {});\n' },
-		"exports no @FsmGroup, @FsmPort, Bundle, @SvEnum or SvPackage named Nope",
+		"exports no @FsmGroup, @FsmPort, Bundle, @SvEnum, @SvStruct or SvPackage named Nope",
 	],
 	[
 		"import cycle",

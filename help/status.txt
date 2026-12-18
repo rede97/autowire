@@ -20,6 +20,7 @@ Landed
                             Wait(condition), Wire(expr), branches, loops, pulses (multi-bit), Dff, ?:,
                             SvPackage functions, inlined sub-FSMs, push / pop, Chan + Instance,
                             @FsmPort, Bundle, named bits, @SvEnum types and one-hot masks,
+                            @SvStruct packed ports, nested fields and logic wrappers,
                             cross-file import, Escape (guarded tasks), statePrefix /
                             stateEncoding / stateValues / exportState
                             (docs/state/async-fsm.md §11); demo/state (help fsm)

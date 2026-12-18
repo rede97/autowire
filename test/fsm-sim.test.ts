@@ -29,6 +29,7 @@ const DEMOS = [
 	"escape_ctl",
 	"cmd_ctl",
 	"reply_ctl",
+	"packet_ctl",
 ];
 const USER_PKGS = [join(demo, "rtl/dump_pkg.sv")];
 
@@ -165,6 +166,7 @@ describe("verilator", () => {
 		["esc_one", "", "esc_one", ""],
 		["cmd_post", "cmd_ctl", "cmd_post", ""],
 		["reply_ctl", "reply_ctl", "reply_ctl", ""],
+		["packet_ctl_wrap", "packet_ctl", "packet_ctl", ""],
 	] as const)
 		verilatorTest(
 			`${top}: cycle behavior`,

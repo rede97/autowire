@@ -14,17 +14,17 @@ export interface Signal {
 
 export interface OutputPort {
 	/** Output `v` (1 when omitted, 1-bit only) on the move that runs this segment; 0 otherwise (§6.1). */
-	pulse(v?: Signal | number): void;
+	pulse(v?: Message): void;
 }
 
-export interface DffReg {
+export interface DffReg<T = Signal> {
 	/** Write `v` on the move that runs this segment (§6.5). */
-	set(v: Signal | number): void;
-	readonly val: Signal;
+	set(v: Message): void;
+	readonly val: T;
 }
 
-/** A channel message: one N-bit value, or `{ field: value }` for a record channel. */
-export type Message = Signal | number | Record<string, Signal | number>;
+/** A signal, a packed value, or the fields of a record channel. */
+export type Message = Signal | number | { [name: string]: Message };
 
 /** Sending end of a channel: vld / rdy / data or named fields (§6.2). */
 export interface PushEnd {
@@ -33,31 +33,43 @@ export interface PushEnd {
 }
 
 /** Receiving end of a channel (§6.2). */
-export interface PopEnd {
+export interface PopEnd<T = unknown> {
 	/** State: hold rdy until vld; the data (or `r.<field>`) is valid in the segment that follows. */
-	pop(): Promise<Signal & Record<string, Signal>>;
+	pop(): Promise<T>;
 }
 
 /** A channel inside an @Fsm: one end for this module, the other for an Instance (§5.3). */
-export interface ChanPair extends PushEnd, PopEnd {
+export interface ChanPair<T> extends PushEnd, PopEnd<T> {
 	readonly tx: PushEnd;
-	readonly rx: PopEnd;
+	readonly rx: PopEnd<T>;
 }
 
 /** `Caller(this.sub, { bound })`: a shared server running a sub-FSM (§5.4). */
 export interface CallerPort {
 	/** Two states, L_REQ then L_RSP: send the unbound Inputs, wait for the result. */
-	call(args?: Record<string, Signal | number>): Promise<Signal>;
+	call(args?: Record<string, Message>): Promise<Signal>;
 }
 
-/** An @SvEnum class used as a port, field or register type (§2.8). */
-export type EnumClass = abstract new (...args: never[]) => unknown;
-
-/** Width `N` or an @SvEnum class. */
-export type Width = number | EnumClass;
-
-/** `N` (or an @SvEnum class) for one data field, or `{ name: width, ... }` (`{}` is a bare token). */
+/** Width `N`, @SvEnum or @SvStruct. */
+export type Width = number | (abstract new (...args: never[]) => unknown);
 export type Shape = Width | Record<string, Width>;
+
+/** @SvEnum classes have only static members; struct fields are instance properties. */
+type Packed<F> = {
+	readonly [K in keyof F]: SignalOf<F[K]>;
+} & {
+	with(changes: Partial<Record<keyof F, Message>>): Packed<F>;
+} & Signal;
+type SignalOf<T> = T extends abstract new (
+	...args: never[]
+) => infer F
+	? keyof F extends never
+		? Signal
+		: Packed<F>
+	: Signal;
+type Payload<T> = T extends Width
+	? SignalOf<T>
+	: { readonly [K in keyof T]: SignalOf<T[K]> };
 
 export interface FsmOptions {
 	statePrefix?: string;
@@ -65,11 +77,11 @@ export interface FsmOptions {
 	exportState?: boolean;
 	/** Output port action_o: the action struct, every enter_<S> included. */
 	exportAction?: boolean;
-	/** Also emit a wrapper module (true: <name>_wrap) whose enum ports (the state type too) are logic. */
+	/** Also emit a wrapper module (true: <name>_wrap) with logic ports for enums and packed structs. */
 	wrap?: boolean | string;
 	/** State enum type name; default <module>_state_e. */
 	stateType?: string;
-	/** @SvEnum package (this file or an imported one) for the state enum and action struct; default <module>_pkg. */
+	/** Type package (this file or an imported one) for state and action; default <module>_pkg. */
 	pkg?: string;
 	stateValues?: Record<string, number>;
 }
@@ -92,14 +104,16 @@ export declare function Fsm(
 export declare function Bundle<
 	T extends Record<string, Signal | OutputPort | DffReg | PushEnd | PopEnd>,
 >(ports: T): T;
-export declare function Input(
-	width: Width,
+export declare function Input<T extends Width>(
+	width: T,
 	options?: { fields: Record<string, number> },
-): Signal;
+): SignalOf<T>;
 export declare function Output(width: Width): OutputPort;
 export declare function Const(width: number, value: number): Signal;
 /** A continuous combinational signal; inferred width and type, no storage (§2.4). */
-export declare function Wire(expr: Signal | number | boolean): Signal;
+export declare function Wire<T extends Signal | number | boolean>(
+	expr: T,
+): T extends Signal ? T : Signal;
 /** Hold one state until the one-bit condition is true (§3.1). */
 export declare function Wait(
 	condition: Signal | number | boolean,
@@ -112,17 +126,17 @@ export declare function Select(
 	arms: Record<string | number, Signal | number>,
 	dflt: Signal | number,
 ): Signal;
-export declare function Dff(
-	width: Width,
+export declare function Dff<T extends Width>(
+	width: T,
 	options?: {
 		reset?: number | Signal;
 		external?: boolean;
 		fields?: Record<string, number>;
 	},
-): DffReg;
+): DffReg<SignalOf<T>>;
 export declare function PushPort(shape: Shape): PushEnd;
-export declare function PopPort(shape: Shape): PopEnd;
-export declare function Chan(shape: Shape): ChanPair;
+export declare function PopPort<T extends Shape>(shape: T): PopEnd<Payload<T>>;
+export declare function Chan<T extends Shape>(shape: T): ChanPair<Payload<T>>;
 /** An independent process: `Instance(this.fsm, { port: signal | channel end, ... })` (§5.3). */
 export declare function Instance(
 	target: unknown,
@@ -135,14 +149,13 @@ export declare function Caller(
 ): CallerPort;
 export declare const ALWAYS_0: Signal;
 export declare const ALWAYS_1: Signal;
-export declare function SvPackage(
-	name: string,
-	fns: Record<string, unknown>,
-): Record<string, (...args: Signal[]) => Signal>;
-export declare function SvFunction(sig: {
-	args: Record<string, number>;
-	ret: number;
-}): unknown;
+export declare function SvPackage<
+	T extends Record<string, (...args: Message[]) => Signal>,
+>(name: string, fns: T): T;
+export declare function SvFunction<T extends Width>(sig: {
+	args: Record<string, Width>;
+	ret: T;
+}): (...args: Message[]) => SignalOf<T>;
 /** `[r =] await Escape(c, task)`: while `c` holds, every state of `task` leaves to the
  *  statement after the call, before its own condition; `if (c) { ... }` there is the
  *  handler. `task` is a wait / push / pop, a sub-FSM call or another Escape, written
@@ -162,4 +175,9 @@ export declare function SvEnum(options: {
 	name?: string;
 	width?: number;
 	prefix?: string;
+}): <T>(cls: T, ctx?: unknown) => T;
+/** Instance fields in declaration order become a packed SystemVerilog typedef (§2.10). */
+export declare function SvStruct(options: {
+	pkg: string;
+	name?: string;
 }): <T>(cls: T, ctx?: unknown) => T;

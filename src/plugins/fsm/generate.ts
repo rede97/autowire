@@ -10,7 +10,7 @@ import { BodyCompiler, type Shared } from "./cfg.ts";
 import { emitGroup, type PkgPart } from "./emit.ts";
 import { type Loader, parseUnit } from "./front.ts";
 import { lower } from "./lower.ts";
-import type { Fsm, FsmMethod, Unit } from "./model.ts";
+import type { Fsm, FsmMethod, Ty, Unit } from "./model.ts";
 import { FsmError, Src } from "./source.ts";
 
 export interface CompiledGroup {
@@ -18,7 +18,7 @@ export interface CompiledGroup {
 	file: string;
 	/** The file without the parts other groups hand to its packages. */
 	sv: string;
-	/** The files (stem, text) with the given parts merged into its @SvEnum packages;
+	/** The files (stem, text) with the given parts merged into its type packages;
 	 *  `split`: one file per module. */
 	render: (
 		inbound: PkgPart[],
@@ -28,9 +28,9 @@ export interface CompiledGroup {
 	outbound: PkgPart[];
 	/** Absolute paths of the groups this one instantiates (other files). */
 	instantiates: string[];
-	/** Absolute paths of the files whose @SvEnum types this one imports. */
-	enumFiles: string[];
-	/** SV packages this file declares (@SvEnum). */
+	/** Files providing SV type definitions needed by this group. */
+	typeFiles: string[];
+	/** SV packages this file declares. */
 	packages: string[];
 }
 
@@ -176,35 +176,37 @@ export async function compileFsm(
 		for (const m of g.methods)
 			if (m.sub && !shared.used.has(m.node))
 				src.fail(m.node.key, `sub-FSM ${m.name} is never called (§5)`);
-	// A Bundle or @FsmPort can bring in an enum without importing its name here.
 	const visible = new Set<string>();
-	const enumFiles = new Set<string>();
-	for (const t of unit.enums.values()) {
+	const typeFiles = new Set<string>();
+	for (const t of unit.types.values()) {
 		visible.add(t.pkg);
-		if (t.abs !== unit.abs) enumFiles.add(t.abs);
+		if (t.abs !== unit.abs) typeFiles.add(t.abs);
 	}
-	for (const f of fsms)
-		for (const p of f.ports) {
-			if ("msg" in p) {
-				for (const field of p.msg.fields)
-					if (field.enum && field.enum.abs !== unit.abs)
-						enumFiles.add(field.enum.abs);
-			} else if (p.enum && p.enum.abs !== unit.abs) enumFiles.add(p.enum.abs);
-		}
-	// @Fsm({ pkg }) names an @SvEnum package this file declares or imports.
+	// Inlined methods, bundles and generated servers can introduce types
+	// without an explicit import at the instantiation site.
+	const requireType = ({ dtype }: Ty) => {
+		if (dtype && dtype.abs !== unit.abs) typeFiles.add(dtype.abs);
+	};
 	for (const f of fsms) {
+		for (const p of f.ports) {
+			if ("msg" in p) p.msg.fields.forEach(requireType);
+			else requireType(p);
+		}
+		for (const c of f.chans) c.msg.fields.forEach(requireType);
+		f.wires.forEach(requireType);
+		f.privateDffs.forEach(requireType);
 		const p = f.options.pkg;
 		if (p && !visible.has(p.name))
 			src.fail(
 				p.node,
-				`pkg ${p.name} is not an @SvEnum package of this file or one it imports (§6.5)`,
+				`pkg ${p.name} is not a type package of this file or one it imports (§6.5)`,
 			);
 	}
 	const input = {
 		name: g.name,
 		comment: g.comment,
 		fsms,
-		enums: unit.ownEnums,
+		types: unit.ownTypes,
 	};
 	const first = emitGroup(input, src.file, g.file);
 	return {
@@ -214,8 +216,8 @@ export async function compileFsm(
 			emitGroup(input, src.file, g.file, inbound, split).files,
 		outbound: first.outbound,
 		instantiates: [...instantiates],
-		enumFiles: [...enumFiles],
-		packages: [...new Set(unit.ownEnums.map((t) => t.pkg))],
+		typeFiles: [...typeFiles],
+		packages: [...new Set(unit.ownTypes.map((t) => t.pkg))],
 	};
 }
 
@@ -246,16 +248,16 @@ async function planOutputs(ws: WorkspaceConfig, only: string | undefined) {
 	for (const s of ws.fsmSources) {
 		const g = await compileFsm(parsed, s.mjs);
 		const file = parsed.file(s.mjs);
-		for (const t of [...g.instantiates, ...g.enumFiles])
+		for (const t of [...g.instantiates, ...g.typeFiles])
 			if (!registered.has(norm(t)))
 				throw new Error(
-					`fsm: ${file} uses a module or an @SvEnum of ${parsed.file(t)}, which is not an [fsm.<id>] source`,
+					`fsm: ${file} uses a module or type of ${parsed.file(t)}, which is not an [fsm.<id>] source`,
 				);
 		for (const p of g.packages) {
 			const other = pkgs.get(p);
 			if (other)
 				throw new Error(
-					`fsm: SV package ${p} is declared by @SvEnum in both ${other} and ${file}`,
+					`fsm: SV package ${p} is declared in both ${other} and ${file}`,
 				);
 			pkgs.set(p, file);
 		}

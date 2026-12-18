@@ -12,6 +12,10 @@ export type Sv =
 	| { k: "tern"; c: Sv; a: Sv; b: Sv }
 	/** User SV function call `pkg::fn(args)` (§2.3). */
 	| { k: "call"; fn: string; args: Sv[] }
+	| { k: "member"; base: Sv; field: string }
+	| { k: "bits"; base: Sv; hi: number; lo?: number }
+	/** Packed fields in typedef order, not the order of a DSL literal. */
+	| { k: "pack"; dtype: StructType; values: Sv[] }
 	/** `Select(sel, { KEY: v, ... }, dflt)`: a `case (sel)` (§2.1); inline it reads as a ?: chain. */
 	| { k: "sel"; sel: Sv; arms: { key: Sv; v: Sv }[]; dflt: Sv }
 	/** `Select(1, { cond: v, ... }, dflt)`: priority `if / else if / else` (X/Z falls through). */
@@ -21,29 +25,26 @@ export type Sv =
 export type Key = number[];
 
 /** A typed signal value. `value` is set when the signal is a compile-time constant. */
-export interface Sig {
+export interface Sig extends Ty {
 	sv: Sv;
-	width: number;
 	fields?: Map<string, number>;
 	value?: bigint;
 	/** bits() may select from named signals. A user call already has a shared wire. */
 	named?: boolean | "call";
-	/** A value of an @SvEnum type: only compares (===, !==) and selects (?:). */
-	enum?: EnumType;
 }
 
-/** `@SvEnum`: an SV enum typedef or a set of one-hot bit indices in `pkg` (§2.8). */
-export interface EnumType {
-	/** JS class name. */
+/** Hardware layout shared by ports, register values, expressions and messages.
+ *  With no dtype this is a plain logic vector; named types compare by identity. */
+export interface Ty {
+	width: number;
+	dtype?: NamedType;
+}
+
+interface TypeDeclaration {
 	cls: string;
-	/** SV typedef name (unused for one-hot kinds). */
 	name: string;
 	pkg: string;
 	width: number;
-	onehot: boolean;
-	/** JS member → SV name and declared value (bit index for onehot), in order. */
-	members: Map<string, { sv: string; value: bigint }>;
-	/** The class doc comment, copied above the SV declarations (§2.8). */
 	comment: string[];
 	node: Node;
 	src: Src;
@@ -51,29 +52,34 @@ export interface EnumType {
 	abs: string;
 }
 
-/** Width of a port, field or register, and its enum type when it has one. */
-export interface Ty {
-	width: number;
-	enum?: EnumType;
+export type NamedType = EnumType | StructType;
+
+export interface EnumType extends TypeDeclaration {
+	kind: "enum";
+	/** One-hot declarations export indices, but their values are plain vectors. */
+	onehot: boolean;
+	members: Map<string, { sv: string; value: bigint }>;
 }
 
-export interface InputPort {
+export interface StructType extends TypeDeclaration {
+	kind: "struct";
+	/** SV packed order: the first field occupies the most significant bits. */
+	fields: Map<string, Ty>;
+}
+
+export interface InputPort extends Ty {
 	k: "input";
 	name: string;
-	width: number;
 	fields?: Map<string, number>;
-	enum?: EnumType;
 	node: Node;
 	used: boolean;
 	/** `// title` comment lines above the port: group header in the SV port list. */
 	group?: string[];
 }
 
-export interface OutputPort {
+export interface OutputPort extends Ty {
 	k: "output";
 	name: string;
-	width: number;
-	enum?: EnumType;
 	node: Node;
 	sites: Action[];
 	group?: string[];
@@ -81,12 +87,10 @@ export interface OutputPort {
 	byInst?: Inst;
 }
 
-export interface DffReg {
+export interface DffReg extends Ty {
 	k: "dff";
 	name: string;
-	width: number;
 	fields?: Map<string, number>;
-	enum?: EnumType;
 	reset: bigint;
 	/** port: ff_<name> block drives the output port; external: _set/_next/_val
 	 *  ports; body: private ff_<name> block on a <name>_val signal. */
@@ -98,10 +102,8 @@ export interface DffReg {
 }
 
 /** A field of a channel message: SV wire <port>_<name>. */
-export interface MsgField {
+export interface MsgField extends Ty {
 	name: string;
-	width: number;
-	enum?: EnumType;
 }
 
 /** What a channel carries (§6.2): one N-bit `data`, or a record of named fields
@@ -158,8 +160,6 @@ export interface CallerBinding {
 	callee: FsmMethod;
 	/** Call arguments: the callee's unbound Inputs, in its port order. */
 	args: MsgField[];
-	/** Result width; 0 when the callee returns nothing. */
-	result: number;
 	req: Chan;
 	rsp: Chan;
 	inst: Inst;
@@ -179,10 +179,8 @@ export interface Iface {
 }
 
 /** `const c = Wire(expr)`: logic c; assign c = ...; */
-export interface Wire {
+export interface Wire extends Ty {
 	name: string;
-	width: number;
-	enum?: EnumType;
 	sv: Sv;
 	node: Node;
 	key: Key;
@@ -203,10 +201,8 @@ export interface SigBinding {
 }
 
 /** Value assigned to a `let`: valid only in the segment its producer ends (§2.4). */
-export interface LetSource {
+export interface LetSource extends Ty {
 	sv: Sv;
-	width: number;
-	enum?: EnumType;
 	/** For errors: "the pop in state RSP", "the Scan call". */
 	what: string;
 	/** pop data: reading it marks the port's fields as used. */
@@ -245,7 +241,7 @@ export interface Inst {
 	module: string;
 	node: Node;
 	/** SV port of the instance → connected expression, in the target's port order. */
-	conn: [string, string][];
+	conn: [string, string | Sv][];
 }
 
 export type Action =
@@ -402,11 +398,11 @@ export interface FsmOptions {
 	exportState?: boolean;
 	/** Output port action_o (the normalized <module>_action_t struct). */
 	exportAction?: boolean;
-	/** Module name of a logic-typed wrapper (enum ports as logic vectors). */
+	/** Module name of a wrapper with named types exposed as logic vectors. */
 	wrap?: string;
 	/** State enum type name; default <module>_state_e. */
 	stateType?: string;
-	/** Package for the state enum and the action struct: an @SvEnum package of this
+	/** Package for the state enum and the action struct: a type package of this
 	 *  file or an imported one; default <module>_pkg in this file. */
 	pkg?: { name: string; node: Node };
 }
@@ -442,9 +438,9 @@ export interface Fsm {
 
 /** One function of a user SV package (§2.3). */
 export interface SvFn {
-	/** Argument widths in declaration order. */
-	args: number[];
-	ret: number;
+	/** Argument types in declaration order. */
+	args: Ty[];
+	ret: Ty;
 }
 
 /** `const x = SvPackage("name", { ... })`: never generated, only called. */
@@ -506,14 +502,13 @@ export interface Unit {
 	packages: Map<string, SvPkg>;
 	/** @FsmPort classes and Bundle consts by local name. */
 	ifaces: Map<string, IfaceClass>;
-	/** @SvEnum classes by local name, imported ones included. */
-	enums: Map<string, EnumType>;
-	/** @SvEnum classes declared in this file: their packages go into its output. */
-	ownEnums: EnumType[];
+	/** @SvEnum and @SvStruct declarations, including imported aliases. */
+	types: Map<string, NamedType>;
+	/** Only declarations owned by this file generate packages here. */
+	ownTypes: NamedType[];
 	/** @FsmGroup classes by local name, imported ones included. */
 	groups: Map<string, Group>;
 	/** The file's own @FsmGroup class. */
 	group?: Group;
-	/** Exported names: groups, interfaces, packages, enums. */
-	exports: Map<string, Group | IfaceClass | SvPkg | EnumType>;
+	exports: Map<string, Group | IfaceClass | SvPkg | NamedType>;
 }

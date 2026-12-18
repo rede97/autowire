@@ -13,7 +13,6 @@ import type {
 import { intLit, widthLit } from "./expr.ts";
 import type {
 	DffReg,
-	EnumType,
 	FsmOptions,
 	Group,
 	HsPort,
@@ -21,6 +20,7 @@ import type {
 	IfaceClass,
 	MsgField,
 	MsgShape,
+	NamedType,
 	Port,
 	SvFn,
 	SvPkg,
@@ -50,6 +50,7 @@ const BUILTINS: Record<string, true> = {
 	SvFunction: true,
 	Escape: true,
 	SvEnum: true,
+	SvStruct: true,
 	ALWAYS_0: true,
 	ALWAYS_1: true,
 };
@@ -111,8 +112,8 @@ const emptyUnit = (src: Src, abs: string): Unit => ({
 	builtins: new Map(),
 	packages: new Map(),
 	ifaces: new Map(),
-	enums: new Map(),
-	ownEnums: [],
+	types: new Map(),
+	ownTypes: [],
 	groups: new Map(),
 	exports: new Map(),
 });
@@ -135,14 +136,19 @@ export async function parseUnit(
 
 /** Source the compiler writes itself (a Caller server, §5.4): every builtin is
  *  in scope under its own name, plus the names of the file it was made for. */
-export function parseSynthetic(src: Src, from: Unit): Unit {
+export function parseSynthetic(
+	src: Src,
+	from: Unit,
+	extraTypes?: ReadonlyMap<string, NamedType>,
+): Unit {
 	const unit = emptyUnit(src, from.abs);
 	for (const b of Object.keys(BUILTINS)) unit.builtins.set(b, b);
 	for (const [k, v] of from.builtins)
 		if (!unit.builtins.has(k)) unit.builtins.set(k, v);
 	for (const [k, v] of from.packages) unit.packages.set(k, v);
 	for (const [k, v] of from.ifaces) unit.ifaces.set(k, v);
-	for (const [k, v] of from.enums) unit.enums.set(k, v);
+	for (const [k, v] of from.types) unit.types.set(k, v);
+	if (extraTypes) for (const [k, v] of extraTypes) unit.types.set(k, v);
 	for (const [k, v] of from.groups) unit.groups.set(k, v);
 	fillUnit(unit, parseText(src));
 	return unit;
@@ -153,6 +159,23 @@ const TOP_CONST =
 
 function fillUnit(unit: Unit, file: File) {
 	const src: Src = unit.src;
+	// Typedefs (null) and enum members (their class) share the package namespace.
+	const names = new Map<string, string | null>();
+	function claim(t: NamedType, member?: string) {
+		const name = member ?? t.name;
+		const key = `${t.pkg}::${name}`;
+		const prev = names.get(key);
+		if (prev !== undefined) {
+			if (prev && member)
+				src.fail(
+					t.node,
+					`${key} is a member of ${prev} too; give one of them a prefix`,
+				);
+			if (!prev && !member) src.fail(t.node, `${key} is declared twice`);
+			src.fail(t.node, `package ${t.pkg} declares ${name} twice`);
+		}
+		names.set(key, member ? t.cls : null);
+	}
 	let groupDecl:
 		| {
 				decl: ClassDeclaration;
@@ -188,7 +211,7 @@ function fillUnit(unit: Unit, file: File) {
 				unit.ifaces.set(name, c);
 				if (exported) unit.exports.set(name, c);
 			} else if (kind === "SvPackage") {
-				const pkg = svPackage(src, init, unit.builtins);
+				const pkg = svPackage(unit, init);
 				unit.packages.set(name, pkg);
 				if (exported) unit.exports.set(name, pkg);
 			} else src.fail(init, TOP_CONST);
@@ -197,7 +220,7 @@ function fillUnit(unit: Unit, file: File) {
 		if (decl?.type !== "ClassDeclaration")
 			return src.fail(
 				stmt,
-				"the top level holds imports, Bundle / SvPackage consts, @SvEnum / @FsmPort classes and one @FsmGroup class",
+				"the top level holds imports, Bundle / SvPackage consts, @SvEnum / @SvStruct / @FsmPort classes and one @FsmGroup class",
 			);
 		const decos = decl.decorators ?? [];
 		const deco = decos[0]?.expression;
@@ -206,30 +229,25 @@ function fillUnit(unit: Unit, file: File) {
 			head?.type === "Identifier" ? unit.builtins.get(head.name) : undefined;
 		if (
 			decos.length !== 1 ||
-			(kind !== "FsmGroup" && kind !== "FsmPort" && kind !== "SvEnum") ||
+			(kind !== "FsmGroup" &&
+				kind !== "FsmPort" &&
+				kind !== "SvEnum" &&
+				kind !== "SvStruct") ||
 			(kind === "FsmPort" && deco?.type === "CallExpression")
 		)
 			src.fail(
 				decl,
-				"a class needs exactly one decorator: @FsmGroup[({ file })], @FsmPort or @SvEnum({...})",
+				"a class needs exactly one decorator: @FsmGroup[({ file })], @FsmPort, @SvEnum({...}) or @SvStruct({...})",
 			);
 		if (decl.superClass)
 			src.fail(decl.superClass, "an fsm class cannot extend");
 		if (!decl.id) return src.fail(decl, "the class needs a name");
-		if (kind === "SvEnum") {
-			const t = svEnum(src, decl, deco, unit.abs, docComment(src, stmt));
-			for (const o of unit.ownEnums)
-				if (o.pkg === t.pkg && !o.onehot && !t.onehot && o.name === t.name)
-					src.fail(decl, `${t.pkg}::${t.name} is declared twice`);
-				else if (o.pkg === t.pkg)
-					for (const m of t.members.values())
-						if ([...o.members.values()].some((x) => x.sv === m.sv))
-							src.fail(
-								decl,
-								`${t.pkg}::${m.sv} is a member of ${o.cls} too; give one of them a prefix`,
-							);
-			unit.enums.set(t.cls, t);
-			unit.ownEnums.push(t);
+		if (kind === "SvEnum" || kind === "SvStruct") {
+			const t = svType(unit, kind, decl, deco, stmt);
+			if (t.kind === "struct" || !t.onehot) claim(t);
+			if (t.kind === "enum") for (const m of t.members.values()) claim(t, m.sv);
+			unit.types.set(t.cls, t);
+			unit.ownTypes.push(t);
 			if (exported) unit.exports.set(t.cls, t);
 			continue;
 		}
@@ -289,10 +307,10 @@ async function importDecl(
 		if (!x)
 			src.fail(
 				s,
-				`${stmt.source.value} exports no @FsmGroup, @FsmPort, Bundle, @SvEnum or SvPackage named ${name}`,
+				`${stmt.source.value} exports no @FsmGroup, @FsmPort, Bundle, @SvEnum, @SvStruct or SvPackage named ${name}`,
 			);
 		if ("fns" in x) unit.packages.set(local, x);
-		else if ("members" in x) unit.enums.set(local, x);
+		else if ("kind" in x) unit.types.set(local, x);
 		else if ("fields" in x) unit.ifaces.set(local, x);
 		else unit.groups.set(local, x);
 	}
@@ -478,7 +496,7 @@ function fsmOptions(
 			if (v.type !== "StringLiteral")
 				return src.fail(
 					v,
-					'pkg is the name of an @SvEnum package, e.g. "dphy_rdi_fsm_pkg"',
+					'pkg is the name of an @SvEnum or @SvStruct package, e.g. "dphy_rdi_fsm_pkg"',
 				);
 			checkSvId(src, v, v.value, "package name");
 			out.pkg = { name: v.value, node: v };
@@ -628,11 +646,18 @@ function portDecl(
 	return { k: "output", ...ty, name, node, sites: [] };
 }
 
-/** A width literal, or an @SvEnum class name: its width and type (§2.8). */
+/** A width literal or a named type. One-hot masks are plain vectors (§2.9). */
 export function tyOf(unit: Unit, n: Node | undefined): Ty {
-	const t = n?.type === "Identifier" ? unit.enums.get(n.name) : undefined;
-	if (!t) return { width: widthLit(unit.src, n) };
-	return t.onehot ? { width: t.width } : { width: t.width, enum: t };
+	if (n?.type !== "Identifier") return { width: widthLit(unit.src, n) };
+	const t = unit.types.get(n.name);
+	if (!t)
+		return unit.src.fail(
+			n,
+			`unknown type ${n.name}; import or declare an @SvEnum or @SvStruct before use`,
+		);
+	return t.kind === "enum" && t.onehot
+		? { width: t.width }
+		: { width: t.width, dtype: t };
 }
 
 /** `N` (one data field) or `{ addr: 8, we: 1 }` (named fields; `{}` is a token) (§6.2). */
@@ -834,7 +859,8 @@ function instantiate(
 }
 
 function bitFields(src: Src, node: Node, ty: Ty): Map<string, number> {
-	if (ty.enum) src.fail(node, "fields require a plain vector, not an enum");
+	if (ty.dtype)
+		src.fail(node, "fields require a plain vector, not an enum or struct");
 	if (node.type !== "ObjectExpression" || !node.properties.length)
 		return src.fail(
 			node,
@@ -888,20 +914,24 @@ export function dffDecl(
 				fields = bitFields(src, p.value, ty);
 			} else if (key === "reset" && p.type === "ObjectProperty") {
 				const v = p.value;
-				if (ty.enum) {
+				if (ty.dtype?.kind === "enum") {
 					const m =
 						v.type === "MemberExpression" &&
 						!v.computed &&
 						v.property.type === "Identifier"
-							? ty.enum.members.get(v.property.name)
+							? ty.dtype.members.get(v.property.name)
 							: undefined;
 					if (!m)
 						return src.fail(
 							v,
-							`reset of a ${ty.enum.name} register is ${ty.enum.cls}.<MEMBER>`,
+							`reset of a ${ty.dtype.name} register is ${ty.dtype.cls}.<MEMBER>`,
 						);
 					reset = m.value;
-				} else reset = intLit(src, v, "reset value");
+				} else {
+					reset = intLit(src, v, "reset value");
+					if (ty.dtype?.kind === "struct" && reset !== 0n)
+						src.fail(v, "an @SvStruct Dff only supports reset: 0");
+				}
 				resetNode = p;
 				if (reset >= 1n << BigInt(width))
 					src.fail(p.value, `reset value does not fit in ${width} bit(s)`);
@@ -934,11 +964,8 @@ export function dffDecl(
 }
 
 /** `const pkg = SvPackage("pkg", { fn: SvFunction({ args: { a: 8 }, ret: 1 }) })` (§2.3). */
-function svPackage(
-	src: Src,
-	init: Node & { type: "CallExpression" },
-	builtins: Map<string, string>,
-): SvPkg {
+function svPackage(unit: Unit, init: Node & { type: "CallExpression" }): SvPkg {
+	const src: Src = unit.src;
 	const shape =
 		'const x = SvPackage("pkg", { fn: SvFunction({ args: { a: 8 }, ret: 1 }) })';
 	const [name, table] = init.arguments;
@@ -957,7 +984,7 @@ function svPackage(
 			p.key.type !== "Identifier" ||
 			sig?.type !== "CallExpression" ||
 			sig.callee.type !== "Identifier" ||
-			builtins.get(sig.callee.name) !== "SvFunction" ||
+			unit.builtins.get(sig.callee.name) !== "SvFunction" ||
 			sig.arguments[0]?.type !== "ObjectExpression"
 		)
 			return src.fail(
@@ -965,25 +992,25 @@ function svPackage(
 				"each function is fn: SvFunction({ args: { a: N, ... }, ret: N })",
 			);
 		checkSvId(src, p.key, p.key.name, "function");
-		let args: number[] | undefined;
-		let ret: number | undefined;
+		let args: Ty[] | undefined;
+		let ret: Ty | undefined;
 		for (const q of sig.arguments[0].properties) {
 			const key =
 				q.type === "ObjectProperty" && q.key.type === "Identifier"
 					? q.key.name
 					: "";
 			if (q.type !== "ObjectProperty") return src.fail(q, "args / ret");
-			if (key === "ret") ret = widthLit(src, q.value);
+			if (key === "ret") ret = tyOf(unit, q.value);
 			else if (key === "args" && q.value.type === "ObjectExpression")
 				args = q.value.properties.map((a) =>
 					a.type === "ObjectProperty"
-						? widthLit(src, a.value)
-						: src.fail(a, "argument width"),
+						? tyOf(unit, a.value)
+						: src.fail(a, "argument width or type"),
 				);
 			else
 				src.fail(
 					q,
-					"SvFunction takes { args: { name: width, ... }, ret: width }",
+					"SvFunction takes { args: { name: width or type, ... }, ret: width or type }",
 				);
 		}
 		if (!args || ret === undefined)
@@ -993,26 +1020,33 @@ function svPackage(
 	return { name: name.value, fns };
 }
 
-/** `@SvEnum({ pkg, name?, width?, prefix?, onehot? }) class C { static M = 0; ... }` (§2.8). */
-function svEnum(
-	src: Src,
+/** A package declaration. Register it only after resolving its field types. */
+function svType(
+	unit: Unit,
+	kind: "SvEnum" | "SvStruct",
 	decl: ClassDeclaration,
 	deco: Expression | undefined,
-	abs: string,
-	comment: string[],
-): EnumType {
+	outer: Node,
+): NamedType {
+	const src: Src = unit.src;
 	const cls = decl.id?.name ?? "";
-	const shape =
-		'@SvEnum({ pkg: "my_pkg" }) class Op { static IDLE = 0; static GO = 1; }';
+	const isEnum = kind === "SvEnum";
+	const shape = isEnum
+		? '@SvEnum({ pkg: "my_pkg" }) class Op { static IDLE = 0; static GO = 1; }'
+		: '@SvStruct({ pkg: "my_pkg" }) class Request { valid = 1; op = Op; }';
 	const opts =
 		deco?.type === "CallExpression" && deco.arguments.length === 1
 			? deco.arguments[0]
 			: undefined;
 	if (opts?.type !== "ObjectExpression")
-		return src.fail(deco ?? decl, `@SvEnum takes one options object: ${shape}`);
+		return src.fail(
+			deco ?? decl,
+			`@${kind} takes one options object: ${shape}`,
+		);
 	let pkg = "";
 	let name: string | undefined;
-	let prefix = upperSnake(cls);
+	const stem = upperSnake(cls);
+	let prefix = stem;
 	let width: number | undefined;
 	let onehot = false;
 	const options = new Set<string>();
@@ -1022,29 +1056,87 @@ function svEnum(
 			p.computed ||
 			p.key.type !== "Identifier"
 		)
-			return src.fail(p, "@SvEnum options: pkg, name, width, prefix, onehot");
+			return src.fail(
+				p,
+				isEnum
+					? "@SvEnum options: pkg, name, width, prefix, onehot"
+					: "@SvStruct options: pkg, name",
+			);
 		const key = p.key.name;
-		if (options.has(key)) src.fail(p, `@SvEnum lists ${key} twice`);
+		if (options.has(key)) src.fail(p, `@${kind} lists ${key} twice`);
 		options.add(key);
 		const v = p.value;
-		if (key === "width") width = widthLit(src, v);
-		else if (key === "onehot") {
+		if (isEnum && key === "width") width = widthLit(src, v);
+		else if (isEnum && key === "onehot") {
 			if (v.type !== "BooleanLiteral")
 				return src.fail(v, "@SvEnum onehot: true | false");
 			onehot = v.value;
-		} else if (key === "pkg" || key === "name" || key === "prefix") {
+		} else if (
+			key === "pkg" ||
+			key === "name" ||
+			(isEnum && key === "prefix")
+		) {
 			if (v.type !== "StringLiteral")
-				return src.fail(v, `@SvEnum ${key} is a string`);
+				return src.fail(v, `@${kind} ${key} is a string`);
 			if (key !== "prefix" || v.value !== "")
-				checkSvId(src, v, v.value, `enum ${key}`);
+				checkSvId(src, v, v.value, `${isEnum ? "enum" : "struct"} ${key}`);
 			if (key === "pkg") pkg = v.value;
 			else if (key === "name") name = v.value;
 			else prefix = v.value;
-		} else src.fail(p, `unknown @SvEnum option ${key}`);
+		} else src.fail(p, `unknown @${kind} option ${key}`);
 	}
-	if (!pkg) src.fail(opts, `@SvEnum names its SV package: ${shape}`);
+	if (!pkg) src.fail(opts, `@${kind} names its SV package: ${shape}`);
 	if (onehot && name !== undefined)
 		src.fail(opts, "@SvEnum onehot: true emits no typedef; drop name");
+	if (name === undefined) {
+		name = `${stem.toLowerCase()}_${isEnum ? "e" : "t"}`;
+		if (!onehot)
+			checkSvId(
+				src,
+				decl.id ?? decl,
+				name,
+				isEnum ? "enum name" : "struct name",
+			);
+	}
+	const common = {
+		cls,
+		name,
+		pkg,
+		comment: docComment(src, outer),
+		node: decl,
+		src,
+		abs: unit.abs,
+	};
+	if (!isEnum) {
+		const fields = new Map<string, Ty>();
+		let bits = 0;
+		for (const m of decl.body.body) {
+			if (
+				m.type !== "ClassProperty" ||
+				m.static ||
+				m.computed ||
+				m.decorators?.length ||
+				m.key.type !== "Identifier" ||
+				(m.value?.type !== "NumericLiteral" && m.value?.type !== "Identifier")
+			)
+				return src.fail(
+					m,
+					`an @SvStruct class holds only non-static fields initialized with a width or type: ${shape}`,
+				);
+			const key = m.key.name;
+			checkSvId(src, m.key, key, "struct field");
+			if (fields.has(key)) src.fail(m.key, `${cls}.${key} is declared twice`);
+			if (m.value.type === "Identifier" && m.value.name === cls)
+				src.fail(m.value, `recursive @SvStruct field ${cls}.${key}`);
+			const ty = tyOf(unit, m.value);
+			bits += ty.width;
+			if (bits > 4096) src.fail(m, `@SvStruct ${cls} width exceeds 4096 bits`);
+			fields.set(key, ty);
+		}
+		if (!fields.size)
+			src.fail(decl, `an @SvStruct class needs at least one field: ${shape}`);
+		return { ...common, kind: "struct", width: bits, fields };
+	}
 	const members = new Map<string, { sv: string; value: bigint }>();
 	const seen = new Map<bigint, string>();
 	let max = 0n;
@@ -1085,16 +1177,11 @@ function svEnum(
 			`${cls} needs ${need} bits for value ${max}, width is ${width}`,
 		);
 	return {
-		cls,
-		name: name ?? `${upperSnake(cls).toLowerCase()}_e`,
-		pkg,
+		...common,
+		kind: "enum",
 		width: width ?? need,
 		onehot,
 		members,
-		comment,
-		node: decl,
-		src,
-		abs,
 	};
 }
 

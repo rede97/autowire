@@ -72,3 +72,8 @@ export function Escape(_cond, task) {
 export function SvEnum() {
 	return (cls) => cls;
 }
+
+/** `@SvStruct({ pkg, name })` on a class of ordered packed fields. */
+export function SvStruct() {
+	return (cls) => cls;
+}

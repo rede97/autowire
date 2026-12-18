@@ -1,14 +1,16 @@
 // Signal expressions (§2.1): typing, width rules, SV printing.
 
-import type { Expression, Node } from "@babel/types";
+import type { Expression, Node, ObjectExpression } from "@babel/types";
 import type {
 	Binding,
 	DffReg,
-	EnumType,
 	LetBinding,
+	NamedType,
 	Sig,
+	StructType,
 	Sv,
 	SvPkg,
+	Ty,
 } from "./model.ts";
 import type { Src } from "./source.ts";
 
@@ -81,6 +83,11 @@ export function svText(e: Sv): string {
 	const wrap = (c: Sv) =>
 		c.k === "bin" || nested(c) ? `(${svText(c)})` : svText(c);
 	if (e.k === "atom") return e.text;
+	if (e.k === "member") return `${svText(e.base)}.${e.field}`;
+	if (e.k === "bits")
+		return `${svText(e.base)}[${e.hi}${e.lo === undefined ? "" : `:${e.lo}`}]`;
+	if (e.k === "pack")
+		return `${e.dtype.pkg}::${e.dtype.name}'({${e.values.map(svText).join(", ")}})`;
 	if (e.k === "call") return `${e.fn}(${e.args.map(svText).join(", ")})`;
 	if (e.k === "un") return `${e.op}${wrap(e.arg)}`;
 	if (e.k === "tern")
@@ -106,10 +113,10 @@ export interface ExprCx {
 	builtin(name: string): string | undefined;
 	/** User SV package declared at the top level (§2.3). */
 	pkg(name: string): SvPkg | undefined;
-	/** @SvEnum class by local name (§2.8). */
-	enumType(name: string): EnumType | undefined;
+	/** @SvEnum or @SvStruct class by local name. */
+	namedType(name: string): NamedType | undefined;
 	/** One wire per distinct call: `fn_<fn>_<n> = pkg::fn(args)`. */
-	userCall(pkg: SvPkg, fn: string, args: Sig[], node: Node): Sig;
+	userCall(pkg: SvPkg, fn: string, args: Sig[], ret: Ty, node: Node): Sig;
 	/** Bind an inline priority `Select(1, ...)` to a combinational wire. */
 	priority(sig: Sig, node: Node): Sig;
 	/** `let r` (or `r.<field>` of a record message): the popped data or inlined
@@ -153,28 +160,36 @@ function sized(src: Src, node: Node, v: bigint, width: number): Sig {
 export const AWAIT_IS_STATE =
 	"await marks a state: use await Wait(condition), a handshake, a sub-FSM call, Caller or Escape (§3.1); a branch or loop condition is a plain signal expression, e.g. if (a & b) (§2.5)";
 
-/** Evaluate to a signal. `width` sizes a bare literal; `enum` requires a value of that type. */
+/** `width` sizes literals; a named target requires a value of that exact type. */
 export function evalSig(
 	cx: ExprCx,
 	node: Expression,
-	o: { width?: number; enum?: EnumType; keepPrio?: boolean } = {},
+	o: Partial<Ty> & { keepPrio?: boolean } = {},
 ): Sig {
-	const v = evalVal(cx, node, o.width, o.keepPrio);
+	const v = evalVal(cx, node, o, o.keepPrio);
+	const target = o.dtype;
+	if (target && (isLit(v) || v.dtype !== target)) {
+		const expected =
+			target.kind === "enum"
+				? `a ${target.cls} value (${target.cls}.<MEMBER>)`
+				: `a ${target.cls} struct value`;
+		const got = isLit(v)
+			? "not a number"
+			: v.dtype
+				? `got a ${v.dtype.cls} value`
+				: `got a ${v.width}-bit signal`;
+		cx.src.fail(node, `expected ${expected}, ${got}`);
+	}
 	if (!isLit(v)) {
-		if (o.enum && v.enum !== o.enum)
+		if (o.width !== undefined && !target && v.dtype?.kind === "struct")
 			cx.src.fail(
 				node,
-				`expected a ${o.enum.cls} value (${o.enum.cls}.<MEMBER>), got ${v.enum ? `a ${v.enum.cls} value` : `a ${v.width}-bit signal`}`,
+				`expected a ${o.width}-bit signal, got a ${v.dtype.cls} struct value`,
 			);
 		if (o.width !== undefined && v.width !== o.width)
 			cx.src.fail(node, `width mismatch: expected ${o.width}, got ${v.width}`);
 		return v;
 	}
-	if (o.enum)
-		cx.src.fail(
-			node,
-			`expected a ${o.enum.cls} value (${o.enum.cls}.<MEMBER>), not a number`,
-		);
 	if (o.width === undefined)
 		cx.src.fail(
 			node,
@@ -183,8 +198,11 @@ export function evalSig(
 	return sized(cx.src, node, v.lit, o.width);
 }
 
-const NO_ENUM_OP =
-	"an enum value only compares (=== / !==) and selects (?:) (§2.8)";
+function noOperator(dtype: NamedType): string {
+	return dtype.kind === "enum"
+		? "an enum value only compares (=== / !==) and selects (?:) (§2.8)"
+		: `read a field of ${dtype.cls}; a struct value only compares (=== / !==) and selects (?:)`;
+}
 
 const BIT_OPS: Record<string, true> = { "&": true, "|": true, "^": true };
 const CMP_OPS: Record<string, string> = {
@@ -196,15 +214,19 @@ const CMP_OPS: Record<string, string> = {
 	">=": ">=",
 };
 
-/** `hint`: the width the context expects; sizes a ?: whose arms are both bare numbers. */
+/** A contextual target sizes bare numbers and types object literals. */
 function evalVal(
 	cx: ExprCx,
 	node: Expression,
-	hint?: number,
+	hint?: Partial<Ty>,
 	keepPrio = false,
 ): Val {
 	const src: Src = cx.src;
 	switch (node.type) {
+		case "ObjectExpression":
+			if (hint?.dtype?.kind !== "struct")
+				return src.fail(node, "an object literal needs an @SvStruct target");
+			return packStruct(cx, hint.dtype, node);
 		case "NumericLiteral":
 			return { lit: intLit(src, node, "number"), node };
 		case "BooleanLiteral":
@@ -219,7 +241,10 @@ function evalVal(
 			const bi = cx.builtin(node.name);
 			if (bi === "ALWAYS_0") return constSig(1, 0n);
 			if (bi === "ALWAYS_1") return constSig(1, 1n);
-			if (cx.enumType(node.name))
+			const dtype = cx.namedType(node.name);
+			if (dtype?.kind === "struct")
+				return src.fail(node, `${node.name} is a struct type, not a value`);
+			if (dtype)
 				return src.fail(
 					node,
 					`${node.name} is an enum type; its values are ${node.name}.<MEMBER>`,
@@ -238,8 +263,8 @@ function evalVal(
 				!node.computed &&
 				!cx.lookup(node.object.name)
 			) {
-				const t = cx.enumType(node.object.name);
-				if (t) {
+				const t = cx.namedType(node.object.name);
+				if (t?.kind === "enum") {
 					const m = t.members.get(node.property.name);
 					if (!m)
 						return src.fail(
@@ -255,7 +280,7 @@ function evalVal(
 					return {
 						sv: { k: "atom", text: member, value: m.value },
 						width: t.width,
-						enum: t,
+						dtype: t,
 					};
 				}
 			}
@@ -269,16 +294,37 @@ function evalVal(
 						width: b.width,
 						fields: b.fields,
 						named: true,
-						enum: b.enum,
+						dtype: b.dtype,
 					};
 				}
-				if (b?.k === "let") return cx.useLet(b, f, node);
+				if (b?.k === "let" && b.src?.fields) return cx.useLet(b, f, node);
+				if (b?.k === "iface" || b?.k === "chan") {
+					const field = cx.ref(node);
+					if (field) return bindingSig(cx, field, src.textOf(node), node);
+				} else if (node.object.type !== "Super") {
+					const base =
+						b?.k === "let"
+							? cx.useLet(b, undefined, node)
+							: evalVal(cx, node.object);
+					if (!isLit(base) && base.dtype?.kind === "struct") {
+						const ty = base.dtype.fields.get(f);
+						if (!ty)
+							return src.fail(
+								node.property,
+								`${base.dtype.cls} has no field ${f}`,
+							);
+						const sv = member(base.sv, f);
+						const named =
+							sv.k === "member" || (sv.k === "atom" && sv.value === undefined);
+						return { sv, width: ty.width, dtype: ty.dtype, named };
+					}
+					if (b?.k === "let")
+						return src.fail(node, `${b.name} has no field ${f}`);
+				}
 			}
-			const b = cx.ref(node);
-			if (b) return bindingSig(cx, b, cx.src.textOf(node), node);
 			return src.fail(
 				node,
-				"only <Dff>.val, interface fields and message fields (r.<field>) can be read from an object",
+				"only <Dff>.val, interface fields, struct fields and message fields (r.<field>) can be read from an object",
 			);
 		}
 		case "AwaitExpression":
@@ -293,7 +339,7 @@ function evalVal(
 			const arg = evalVal(cx, node.argument);
 			if (isLit(arg))
 				src.fail(node, `${node.operator} on a bare number; write Const(N, v)`);
-			if (arg.enum) src.fail(node, NO_ENUM_OP);
+			if (arg.dtype) src.fail(node, noOperator(arg.dtype));
 			if (node.operator === "!" && arg.width !== 1)
 				src.fail(node, `! needs a 1-bit operand, got ${arg.width} bits`);
 			return {
@@ -306,6 +352,8 @@ function evalVal(
 				src.fail(node, "operator ?? is not supported");
 			const l = evalSig(cx, node.left, { width: 1 });
 			const r = evalSig(cx, node.right, { width: 1 });
+			if (l.dtype) src.fail(node.left, noOperator(l.dtype));
+			if (r.dtype) src.fail(node.right, noOperator(r.dtype));
 			return {
 				sv: { k: "bin", op: node.operator, l: l.sv, r: r.sv },
 				width: 1,
@@ -315,31 +363,18 @@ function evalVal(
 			const c = evalVal(cx, node.test);
 			if (isLit(c) || c.width !== 1)
 				src.fail(node.test, "the ?: condition is a 1-bit channel");
-			const av = evalVal(cx, node.consequent);
-			const bv = evalVal(cx, node.alternate);
-			if (isLit(av) && isLit(bv) && hint === undefined)
-				src.fail(
-					node,
-					"both ?: arms are bare numbers; write Const(N, v) for one of them",
-				);
-			const w = isLit(av)
-				? isLit(bv)
-					? (hint as number)
-					: bv.width
-				: av.width;
-			const a = isLit(av) ? sized(src, av.node, av.lit, w) : av;
-			const b = isLit(bv) ? sized(src, bv.node, bv.lit, w) : bv;
-			if (a.width !== b.width)
-				src.fail(node, `width mismatch: ${a.width} vs ${b.width} bits`);
-			if (a.enum !== b.enum)
-				src.fail(
-					node,
-					"both ?: arms are values of the same enum, or neither is (§2.8)",
-				);
+			if (c.dtype) src.fail(node.test, noOperator(c.dtype));
+			const { sigs, width, dtype } = selectionValues(
+				cx,
+				node,
+				[node.consequent, node.alternate],
+				hint,
+			);
+			const [a, b] = sigs as [Sig, Sig];
 			return {
 				sv: { k: "tern", c: c.sv, a: a.sv, b: b.sv },
-				width: w,
-				enum: a.enum,
+				width,
+				dtype,
 			};
 		}
 		case "BinaryExpression": {
@@ -353,8 +388,17 @@ function evalVal(
 				);
 			if (node.left.type === "PrivateName")
 				return src.fail(node, "unsupported operand");
-			const lv = evalVal(cx, node.left);
-			const rv = evalVal(cx, node.right);
+			// A struct on either side can supply the type of an object literal.
+			const left =
+				node.left.type === "ObjectExpression"
+					? undefined
+					: evalVal(cx, node.left);
+			const rv = evalVal(
+				cx,
+				node.right,
+				left && !isLit(left) ? left : undefined,
+			);
+			const lv = left ?? evalVal(cx, node.left, isLit(rv) ? undefined : rv);
 			if (isLit(lv) && isLit(rv))
 				src.fail(node, "both operands are bare numbers");
 			const w = isLit(lv) ? (rv as Sig).width : lv.width;
@@ -362,12 +406,15 @@ function evalVal(
 			const r = isLit(rv) ? sized(src, rv.node, rv.lit, w) : rv;
 			if (l.width !== r.width)
 				src.fail(node, `width mismatch: ${l.width} vs ${r.width} bits`);
-			if (l.enum || r.enum) {
-				if (op !== "===" && op !== "!==") src.fail(node, NO_ENUM_OP);
-				if (l.enum !== r.enum)
+			const dtype = l.dtype ?? r.dtype;
+			if (dtype) {
+				if (op !== "===" && op !== "!==") src.fail(node, noOperator(dtype));
+				if (l.dtype !== r.dtype)
 					src.fail(
 						node,
-						`compare a ${(l.enum ?? r.enum)?.cls} value with another one (${(l.enum ?? r.enum)?.cls}.<MEMBER>)`,
+						dtype.kind === "enum"
+							? `compare a ${dtype.cls} value with another one (${dtype.cls}.<MEMBER>)`
+							: `compare a ${dtype.cls} struct value with another ${dtype.cls} value`,
 					);
 			}
 			const cmp = CMP_OPS[op];
@@ -394,7 +441,7 @@ function bindingSig(cx: ExprCx, b: Binding, name: string, node: Node): Sig {
 				sv: atom(b.name),
 				width: b.width,
 				named: true,
-				enum: b.enum,
+				dtype: b.dtype,
 				fields: b.fields,
 			};
 		case "output":
@@ -438,23 +485,93 @@ function bindingSig(cx: ExprCx, b: Binding, name: string, node: Node): Sig {
 	}
 }
 
+/** Keep .field on named signals. Project an inlined literal or mux before printing:
+ *  not all SV tools allow a member select directly on a cast or expression. */
+function member(base: Sv, field: string, index?: number): Sv {
+	if (base.k === "pack") {
+		if (index === undefined) {
+			index = 0;
+			for (const name of base.dtype.fields.keys()) {
+				if (name === field) break;
+				index++;
+			}
+		}
+		return base.values[index] as Sv;
+	}
+	if (base.k === "sel") return member(selTern(base), field, index);
+	if (base.k === "tern")
+		return {
+			k: "tern",
+			c: base.c,
+			a: member(base.a, field, index),
+			b: member(base.b, field, index),
+		};
+	return { k: "member", base, field };
+}
+
+/** A literal supplies all fields; .with supplies replacements and retains the rest. */
+function packStruct(
+	cx: ExprCx,
+	dtype: StructType,
+	obj: ObjectExpression,
+	base?: Sv,
+): Sig {
+	const src = cx.src;
+	const given = new Map<string, Sv>();
+	for (const p of obj.properties) {
+		if (
+			p.type !== "ObjectProperty" ||
+			p.computed ||
+			p.key.type !== "Identifier"
+		)
+			return src.fail(p, "each struct field is name: value");
+		const name = p.key.name;
+		const ty = dtype.fields.get(name);
+		if (!ty) return src.fail(p.key, `${dtype.cls} has no field ${name}`);
+		if (given.has(name))
+			src.fail(p.key, `duplicate field ${name} of ${dtype.cls}`);
+		given.set(name, evalSig(cx, p.value as Expression, ty).sv);
+	}
+	const values: Sv[] = [];
+	for (const name of dtype.fields.keys()) {
+		const value = given.get(name);
+		if (value) values.push(value);
+		else if (base) values.push(member(base, name, values.length));
+		else return src.fail(obj, `missing field ${name} of ${dtype.cls}`);
+	}
+	return { sv: { k: "pack", dtype, values }, width: dtype.width, dtype };
+}
+
 function fieldBit(src: Src, sig: Sig, name: string, node: Node): number {
 	const bit = sig.fields?.get(name);
 	if (bit === undefined) return src.fail(node, `unknown bit field ${name}`);
 	return bit;
 }
 
-/** Build full-width masks, preserving all unnamed bits, including above bit 31. */
 function updateFields(cx: ExprCx, node: MethodCall, clear: boolean): Sig {
 	const src: Src = cx.src;
 	const sig = evalSig(cx, node.callee.object);
 	const [obj] = node.arguments;
+	const struct = sig.dtype?.kind === "struct" ? sig.dtype : undefined;
+	if (struct && clear)
+		return src.fail(
+			node,
+			"without() cannot clear struct fields; use with({ field: value })",
+		);
 	if (
 		node.arguments.length !== 1 ||
 		obj?.type !== "ObjectExpression" ||
 		!obj.properties.length
 	)
-		return src.fail(node, "expected one nonempty { field: 1, ... } object");
+		return src.fail(
+			node,
+			struct
+				? "with() expects one nonempty { field: value, ... } object"
+				: "expected one nonempty { field: 1, ... } object",
+		);
+	if (struct) return packStruct(cx, struct, obj, sig.sv);
+
+	// Full-width masks preserve all unnamed bits, including above bit 31.
 	let set = 0n;
 	let unset = 0n;
 	for (const p of obj.properties) {
@@ -490,7 +607,7 @@ function updateFields(cx: ExprCx, node: MethodCall, clear: boolean): Sig {
 function call(
 	cx: ExprCx,
 	node: Expression & { type: "CallExpression" },
-	hint?: number,
+	hint?: Partial<Ty>,
 ): Sig {
 	const src: Src = cx.src;
 	const kind =
@@ -535,9 +652,9 @@ function call(
 			const args = node.arguments.map((a, i) =>
 				a.type === "SpreadElement" || a.type === "ArgumentPlaceholder"
 					? src.fail(a, "unsupported argument")
-					: evalSig(cx, a, { width: fn.args[i] }),
+					: evalSig(cx, a, fn.args[i]),
 			);
-			return cx.userCall(pkg, callee.property.name, args, node);
+			return cx.userCall(pkg, callee.property.name, args, fn.ret, node);
 		}
 	}
 	if (
@@ -552,7 +669,7 @@ function call(
 				node,
 				"bits() selects from a named signal: an Input, a Wire, or a Dff .val",
 			);
-		if (obj.enum) src.fail(node, NO_ENUM_OP);
+		if (obj.dtype) src.fail(node, noOperator(obj.dtype));
 		const args = node.arguments;
 		if (args.length < 1 || args.length > 2)
 			src.fail(node, "bits(i) or bits(hi, lo)");
@@ -569,9 +686,13 @@ function call(
 			);
 		if (obj.width === 1 && args[0]?.type === "StringLiteral")
 			return { sv: obj.sv, width: 1 };
-		const base = svText(obj.sv);
 		return {
-			sv: atom(args.length === 2 ? `${base}[${hi}:${lo}]` : `${base}[${hi}]`),
+			sv: {
+				k: "bits",
+				base: obj.sv,
+				hi,
+				lo: args.length === 2 ? lo : undefined,
+			},
 			width: hi - lo + 1,
 		};
 	}
@@ -583,7 +704,7 @@ function call(
 function select(
 	cx: ExprCx,
 	node: Expression & { type: "CallExpression" },
-	hint?: number,
+	hint?: Partial<Ty>,
 ): Sig {
 	const src: Src = cx.src;
 	const [s, m, d] = node.arguments;
@@ -601,6 +722,11 @@ function select(
 			"Select(sel, { KEY: value, ... }, default) takes a selector, an object literal and a default",
 		);
 	const sel = evalVal(cx, s as Expression);
+	if (!isLit(sel) && sel.dtype?.kind === "struct")
+		return src.fail(
+			s,
+			"the Select selector cannot be a struct; select a field",
+		);
 	const isPrio =
 		(isLit(sel) && sel.lit === 1n) ||
 		(!isLit(sel) && sel.width === 1 && sel.value === 1n);
@@ -626,26 +752,20 @@ function select(
 					p.key,
 					"a Select(1, ...) condition is a 1-bit signal (width mismatch or bare number)",
 				);
-			if (cond.enum)
+			if (cond.dtype)
 				src.fail(
 					p.key,
-					"a Select(1, ...) condition is a 1-bit signal, not an enum",
+					cond.dtype.kind === "enum"
+						? "a Select(1, ...) condition is a 1-bit signal, not an enum"
+						: "a Select(1, ...) condition is a 1-bit signal, not a struct",
 				);
 			arms.push({ c: cond.sv, node: p.value as Expression });
 		}
 		if (arms.length === 0)
 			src.fail(m, "Select needs at least one condition: value arm");
-		const {
-			sigs,
-			width,
-			enum: enumType,
-		} = selectionValues(
-			cx,
-			node,
-			arms.map((a) => a.node),
-			d as Expression,
-			hint,
-		);
+		const values = arms.map((a) => a.node);
+		values.push(d as Expression);
+		const { sigs, width, dtype } = selectionValues(cx, node, values, hint);
 		return {
 			sv: {
 				k: "prio",
@@ -653,7 +773,7 @@ function select(
 				dflt: (sigs[sigs.length - 1] as Sig).sv,
 			},
 			width,
-			enum: enumType,
+			dtype,
 		};
 	}
 	if (isLit(sel))
@@ -665,17 +785,18 @@ function select(
 			return src.fail(p, "a Select arm is KEY: value");
 		const k = p.key;
 		let key: Sig;
-		if (sel.enum) {
+		if (sel.dtype?.kind === "enum") {
+			const t = sel.dtype;
 			if (k.type !== "Identifier")
-				return src.fail(k, `a Select key is a ${sel.enum.cls} member name`);
-			const mem = sel.enum.members.get(k.name);
+				return src.fail(k, `a Select key is a ${t.cls} member name`);
+			const mem = t.members.get(k.name);
 			if (!mem)
 				return src.fail(
 					k,
-					`${sel.enum.cls} has no member ${k.name} (${[...sel.enum.members.keys()].join(", ")})`,
+					`${t.cls} has no member ${k.name} (${[...t.members.keys()].join(", ")})`,
 				);
 			key = {
-				sv: { k: "atom", text: `${sel.enum.pkg}::${mem.sv}`, value: mem.value },
+				sv: { k: "atom", text: `${t.pkg}::${mem.sv}`, value: mem.value },
 				width: sel.width,
 			};
 		} else {
@@ -693,17 +814,9 @@ function select(
 	}
 	if (arms.length === 0)
 		src.fail(m, "Select needs at least one KEY: value arm");
-	const {
-		sigs,
-		width,
-		enum: enumType,
-	} = selectionValues(
-		cx,
-		node,
-		arms.map((a) => a.node),
-		d as Expression,
-		hint,
-	);
+	const values = arms.map((a) => a.node);
+	values.push(d as Expression);
+	const { sigs, width, dtype } = selectionValues(cx, node, values, hint);
 	return {
 		sv: {
 			k: "sel",
@@ -712,38 +825,65 @@ function select(
 			dflt: (sigs[sigs.length - 1] as Sig).sv,
 		},
 		width,
-		enum: enumType,
+		dtype,
 	};
 }
 
+/** Both ?: and Select infer one type from their arms. Defer untyped object
+ *  literals until a sibling (possibly the default) supplies their struct type. */
 function selectionValues(
 	cx: ExprCx,
 	node: Node,
 	arms: Expression[],
-	dflt: Expression,
-	hint: number | undefined,
-): { sigs: Sig[]; width: number; enum?: EnumType } {
+	hint?: Partial<Ty>,
+): Ty & { sigs: Sig[] } {
 	const src = cx.src;
-	const vals = [...arms, dflt].map((n) => ({ n, v: evalVal(cx, n, hint) }));
-	const typed = vals.find((x) => !isLit(x.v))?.v as Sig | undefined;
-	if (!typed && hint === undefined)
-		src.fail(
+	const tern = node.type === "ConditionalExpression";
+	let typed: Sig | undefined;
+	const vals = arms.map((n) => {
+		if (n.type === "ObjectExpression" && !hint?.dtype) return undefined;
+		const v = evalVal(cx, n, hint);
+		if (!typed && !isLit(v)) typed = v;
+		return v;
+	});
+	const width = typed?.width ?? hint?.width;
+	if (width === undefined) {
+		if (vals.includes(undefined))
+			src.fail(node, "an object literal needs an @SvStruct target");
+		return src.fail(
 			node,
-			"every Select value is a bare number; write Const(N, v) for one of them",
+			tern
+				? "both ?: arms are bare numbers; write Const(N, v) for one of them"
+				: "every Select value is a bare number; write Const(N, v) for one of them",
 		);
-	const width = typed ? typed.width : (hint as number);
-	const sigs = vals.map(({ n, v }) => {
-		const x = isLit(v) ? sized(src, v.node, v.lit, width) : v;
+	}
+	const dtype = typed?.dtype;
+	const sigs = vals.map((v, i) => {
+		const n = arms[i] as Expression;
+		const x =
+			v === undefined
+				? evalSig(cx, n, typed)
+				: isLit(v)
+					? sized(src, v.node, v.lit, width)
+					: v;
 		if (x.width !== width)
-			src.fail(n, `width mismatch: ${width} vs ${x.width} bits`);
-		if (x.enum !== typed?.enum)
+			src.fail(tern ? node : n, `width mismatch: ${width} vs ${x.width} bits`);
+		if (x.dtype !== dtype) {
+			if (dtype?.kind === "struct" || x.dtype?.kind === "struct")
+				src.fail(
+					tern ? node : n,
+					`all ${tern ? "?:" : "Select"} values must have the same struct type`,
+				);
 			src.fail(
-				n,
-				"every Select value is a value of the same enum, or none is (§2.8)",
+				tern ? node : n,
+				tern
+					? "both ?: arms are values of the same enum, or neither is (§2.8)"
+					: "every Select value is a value of the same enum, or none is (§2.8)",
 			);
+		}
 		return x;
 	});
-	return { sigs, width, enum: typed?.enum };
+	return { sigs, width, dtype };
 }
 
 type MethodCall = Expression & {

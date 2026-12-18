@@ -57,3 +57,7 @@ mjs = "fsm/cmd_ctl.mjs"
 # §2.9 named bits, one-hot masks and a reusable flat bundle
 [fsm.reply_ctl]
 mjs = "fsm/reply_ctl.mjs"
+
+# §2.10 packed structs, typed handshakes and a plain logic wrapper
+[fsm.packet_ctl]
+mjs = "fsm/packet_ctl.mjs"

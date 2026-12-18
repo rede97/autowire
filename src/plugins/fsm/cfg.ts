@@ -37,7 +37,6 @@ import type {
 	Chan,
 	CNode,
 	DffReg,
-	EnumType,
 	EscapeExit,
 	FsmMethod,
 	Group,
@@ -50,10 +49,12 @@ import type {
 	LetSource,
 	MsgField,
 	MsgShape,
+	NamedType,
 	Port,
 	Sig,
 	State,
 	Sv,
+	Ty,
 	Unit,
 	Wire,
 } from "./model.ts";
@@ -106,7 +107,7 @@ interface Ret {
 	callee: string;
 	/** The caller's `r =`: filled by the first return with a value. */
 	result?: LetSource;
-	width?: number;
+	type?: Ty;
 	values: { node: Node; value: boolean }[];
 }
 
@@ -128,8 +129,8 @@ export interface Body {
 export interface Shared {
 	/** Sub-FSMs inlined anywhere (for "never called"). */
 	used: Set<Node>;
-	/** Result width of each inlined sub-FSM or interface method, 0 for none. */
-	results: Map<Node, number>;
+	/** A missing entry has not yet been compiled; null means no result. */
+	results: Map<Node, Ty | null>;
 }
 
 const byKey = (a: { key: Key }, b: { key: Key }) => {
@@ -173,16 +174,20 @@ const svArgs = (x: Iface) => x.args.join(", ");
 export const unread = (p: HsPort): string[] =>
 	p.msg.fields.map((f) => f.name).filter((n) => !p.reads.has(n));
 
+const sameType = (a: Ty, b: Ty) => a.width === b.width && a.dtype === b.dtype;
+const typeText = (t: Ty) =>
+	t.dtype ? `${t.dtype.pkg}::${t.dtype.name}` : `${t.width}-bit`;
+
 const msgText = (m: MsgShape) =>
 	m.k === "data"
-		? `${m.fields[0]?.width}-bit`
-		: `{ ${m.fields.map((f) => `${f.name}: ${f.width}`).join(", ")} }`;
+		? typeText(m.fields[0] as MsgField)
+		: `{ ${m.fields.map((f) => `${f.name}: ${f.dtype ? typeText(f) : f.width}`).join(", ")} }`;
 
 function sameMsg(a: MsgShape, b: MsgShape): boolean {
 	if (a.k !== b.k || a.fields.length !== b.fields.length) return false;
 	return a.fields.every((f, i) => {
 		const g = b.fields[i];
-		return f.name === g?.name && f.width === g.width && f.enum === g.enum;
+		return f.name === g?.name && sameType(f, g);
 	});
 }
 
@@ -201,7 +206,7 @@ function fieldsMatch(
 function bundleFieldMatches(p: Port, b: Port, module: boolean): boolean {
 	if ("msg" in p || "msg" in b)
 		return "msg" in p && "msg" in b && p.k === b.k && sameMsg(p.msg, b.msg);
-	if (p.width !== b.width || p.enum !== b.enum) return false;
+	if (!sameType(p, b)) return false;
 	if (p.k === "input")
 		return b.k === "input" && fieldsMatch(b.fields, p.fields);
 	if (p.k === "output" || (module && p.place === "port"))
@@ -223,7 +228,7 @@ function shapeOf(x: Binding): string {
 		case "input":
 		case "output":
 		case "dff":
-			return `${x.width}-bit`;
+			return typeText(x);
 		default:
 			return x.k;
 	}
@@ -286,14 +291,14 @@ export class BodyCompiler {
 			builtin: (n) =>
 				this.scope.get(n) ? undefined : this.unit.builtins.get(n),
 			pkg: (n) => this.unit.packages.get(n),
-			enumType: (n) => this.unit.enums.get(n),
+			namedType: (n) => this.unit.types.get(n),
 			priority: (sig, node) => {
 				const name = `state_sel_${this.prioCount++}`;
 				this.claim(name, node);
 				this.wires.push({
 					name,
 					width: sig.width,
-					enum: sig.enum,
+					dtype: sig.dtype,
 					sv: sig.sv,
 					node,
 					key: this.at(node),
@@ -302,11 +307,11 @@ export class BodyCompiler {
 				return {
 					sv: atom(name),
 					width: sig.width,
-					enum: sig.enum,
+					dtype: sig.dtype,
 					named: true,
 				};
 			},
-			userCall: (pkg, fn, args, node) => {
+			userCall: (pkg, fn, args, ret, node) => {
 				const sv: Sv = {
 					k: "call",
 					fn: `${pkg.name}::${fn}`,
@@ -317,9 +322,8 @@ export class BodyCompiler {
 				let c = this.calls.get(key);
 				if (!c) {
 					const ref = { k: "atom" as const, text: `fn#${this.calls.size}` };
-					const ret = pkg.fns.get(fn)?.ret ?? 1;
 					c = {
-						wire: { name: ref.text, width: ret, sv, node, key: at, used: true },
+						wire: { name: ref.text, ...ret, sv, node, key: at, used: true },
 						ref,
 						fn,
 					};
@@ -329,7 +333,12 @@ export class BodyCompiler {
 					c.wire.node = node;
 					c.wire.key = at;
 				}
-				return { sv: c.ref, width: c.wire.width, named: "call" };
+				return {
+					sv: c.ref,
+					width: c.wire.width,
+					dtype: c.wire.dtype,
+					named: "call",
+				};
 			},
 			useLet: (b, field, node) => {
 				const src = b.src;
@@ -356,8 +365,8 @@ export class BodyCompiler {
 				return {
 					sv: src.sv,
 					width: src.width,
-					named: src.sv.k === "atom",
-					enum: src.enum,
+					named: src.sv.k === "atom" || src.sv.k === "member",
+					dtype: src.dtype,
 				};
 			},
 			macro: (node) => this.macro(node),
@@ -664,7 +673,7 @@ export class BodyCompiler {
 			const wire: Wire = {
 				name: sv,
 				width: sig.width,
-				enum: sig.enum,
+				dtype: sig.dtype,
 				sv: sig.sv,
 				node: x,
 				key: this.at(x),
@@ -677,7 +686,7 @@ export class BodyCompiler {
 					sv: atom(sv),
 					width: sig.width,
 					named: true,
-					enum: sig.enum,
+					dtype: sig.dtype,
 					fields: sig.fields,
 				},
 				start,
@@ -807,18 +816,15 @@ export class BodyCompiler {
 		const src: Src = this.src;
 		if (p.k === "input") {
 			const b = given;
-			let text: string;
+			let text: string | Sv;
 			if (b) {
-				if (b.k !== "input")
+				if (b.k !== "input" || !sameType(b, p))
 					return src.fail(v, `${p.name} of ${inst.module} is an Input`);
 				b.used = true;
 				text = b.name;
 			} else {
 				this.touched = [];
-				text = svText(
-					evalSig(this.ecx, v as Expression, { width: p.width, enum: p.enum })
-						.sv,
-				);
+				text = evalSig(this.ecx, v as Expression, p).sv;
 				if (this.touched.length > 0) src.fail(v, LET_LATE);
 			}
 			inst.conn.push([p.name, text]);
@@ -826,10 +832,10 @@ export class BodyCompiler {
 		}
 		const b = given ?? this.ref(v);
 		if (p.k === "output" || (p.k === "dff" && p.place === "port")) {
-			if (b?.k !== "output" || b.width !== p.width || b.enum !== p.enum)
+			if (b?.k !== "output" || !sameType(b, p))
 				return src.fail(
 					v,
-					`${p.name} is a ${p.enum ? p.enum.cls : `${p.width}-bit`} output of ${inst.module}: connect an Output of this method of that type`,
+					`${p.name} is a ${typeText(p)} output of ${inst.module}: connect an Output of this method of that type`,
 				);
 			if (b.byInst)
 				src.fail(v, `${b.name} is already driven by ${b.byInst.name}`);
@@ -1004,10 +1010,15 @@ export class BodyCompiler {
 		const sig = evalSig(this.ecx, test);
 		const needs = this.touched;
 		this.touched = [];
-		if (wait && sig.enum)
+		if (sig.dtype?.kind === "struct")
 			this.src.fail(
 				test,
-				`compare an enum with a member: await Wait(x === ${sig.enum.cls}.<MEMBER>) (§2.8)`,
+				`a condition needs a 1-bit field, not ${typeText(sig)}`,
+			);
+		if (wait && sig.dtype)
+			this.src.fail(
+				test,
+				`compare an enum with a member: await Wait(x === ${sig.dtype.cls}.<MEMBER>) (§2.8)`,
 			);
 		if (sig.width !== 1)
 			this.src.fail(
@@ -1184,13 +1195,13 @@ export class BodyCompiler {
 				)
 					return src.fail(e, "pulse() or pulse(v)");
 				if (b.byInst) src.fail(e, `${b.name} is driven by ${b.byInst.name}`);
-				if (!arg && b.width > 1)
+				if (!arg && (b.width > 1 || b.dtype?.kind === "struct"))
 					src.fail(
 						e,
 						`${b.name} is ${b.width} bits: write ${src.textOf(e.callee.object)}.pulse(value)`,
 					);
 				const value = arg
-					? evalSig(this.ecx, arg, { width: b.width, enum: b.enum })
+					? evalSig(this.ecx, arg, b)
 					: { sv: lit(1, 1n), width: 1, value: 1n };
 				const act: Action = {
 					k: "pulse",
@@ -1212,7 +1223,7 @@ export class BodyCompiler {
 					v.type === "ArgumentPlaceholder"
 				)
 					return src.fail(e, "set(v) takes one value");
-				const value = evalSig(this.ecx, v, { width: b.width, enum: b.enum });
+				const value = evalSig(this.ecx, v, b);
 				const act: Action = {
 					k: "set",
 					dff: b,
@@ -1421,7 +1432,7 @@ export class BodyCompiler {
 		if (msg.k === "data") {
 			const f = msg.fields[0] as MsgField;
 			if (!v) return src.fail(at, "push(v) takes the data");
-			out = [evalSig(this.ecx, v, { width: f.width, enum: f.enum })];
+			out = [evalSig(this.ecx, v, f)];
 		} else if (
 			msg.fields.length === 0 &&
 			(!v || (v.type === "ObjectExpression" && v.properties.length === 0))
@@ -1439,10 +1450,7 @@ export class BodyCompiler {
 				msg.fields.map((f) => f.name),
 			);
 			out = msg.fields.map((f) =>
-				evalSig(this.ecx, given.get(f.name) as Expression, {
-					width: f.width,
-					enum: f.enum,
-				}),
+				evalSig(this.ecx, given.get(f.name) as Expression, f),
 			);
 		}
 		if (this.touched.length > 0) src.fail(v ?? at, LET_LATE);
@@ -1488,14 +1496,14 @@ export class BodyCompiler {
 				sv: atom(`${port.name}_${f.name}`),
 				width: f.width,
 				named: true,
-				enum: f.enum,
+				dtype: f.dtype,
 			});
 			to.src =
 				msg.k === "data"
 					? {
 							sv: atom(`${port.name}_data`),
 							width: msg.fields[0]?.width ?? 0,
-							enum: msg.fields[0]?.enum,
+							dtype: msg.fields[0]?.dtype,
 							what,
 							port,
 						}
@@ -1559,19 +1567,15 @@ export class BodyCompiler {
 			pname: string,
 			v: Expression,
 			pnode: Node,
-			ty?: { width: number; enum?: EnumType; fields?: Map<string, number> },
+			ty?: Ty & { fields?: Map<string, number> },
 		) => {
 			const width = ty?.width;
 			const lb = v.type === "Identifier" ? this.scope.get(v.name) : undefined;
 			if (lb?.k === "let") {
-				if (
-					lb.src &&
-					ty &&
-					(lb.src.width !== ty.width || lb.src.enum !== ty.enum)
-				)
+				if (lb.src && ty && !sameType(lb.src, ty))
 					src.fail(
 						v,
-						`type mismatch: expected ${ty.enum ? ty.enum.cls : `${ty.width} bits`}, got ${lb.src.enum ? lb.src.enum.cls : `${lb.src.width} bits`}`,
+						`type mismatch: expected ${typeText(ty)}, got ${typeText(lb.src)}`,
 					);
 				scope.map.set(pname, lb);
 				return;
@@ -1641,7 +1645,13 @@ export class BodyCompiler {
 			}
 			const b = this.ref(v);
 			const end = b?.k === "chan" ? (p.k === "push" ? b.tx : b.rx) : b;
-			if (!end || end.k !== p.k || shapeOf(end) !== shapeOf(p))
+			if (
+				!end ||
+				end.k !== p.k ||
+				("msg" in p
+					? !("msg" in end && sameMsg(end.msg, p.msg))
+					: !("width" in end && sameType(end, p)))
+			)
 				return src.fail(
 					v,
 					`${pname} of ${name} is a ${shapeOf(p)} ${KIND_TEXT[p.k]}: pass a ${shapeOf(p)} ${KIND_TEXT[p.k]}${p.k === "push" || p.k === "pop" ? " or Chan" : ""} of this method`,
@@ -1714,9 +1724,9 @@ export class BodyCompiler {
 					binds ?? init,
 					`${pname} of ${callee.name} is not an Input: bind it in Caller(...); only Inputs are call arguments`,
 				);
-			else args.push({ name: pname, width: p.width, enum: p.enum });
+			else args.push({ name: pname, width: p.width, dtype: p.dtype });
 		}
-		const result = this.resultWidth(callee);
+		const result = this.resultType(callee);
 		const inst: Inst = {
 			name: `u_${name}`,
 			module: `${this.methodName}_${name}`,
@@ -1740,8 +1750,8 @@ export class BodyCompiler {
 		const req = chan(`${name}_req`, { k: "record", fields: args });
 		const rsp = chan(
 			`${name}_rsp`,
-			result > 0
-				? { k: "data", fields: [{ name: "data", width: result }] }
+			result
+				? { k: "data", fields: [{ name: "data", ...result }] }
 				: { k: "record", fields: [] },
 		);
 		// The server owns req's pop end and rsp's push end.
@@ -1760,7 +1770,6 @@ export class BodyCompiler {
 			name,
 			callee,
 			args,
-			result,
 			req,
 			rsp,
 			inst,
@@ -1796,7 +1805,7 @@ export class BodyCompiler {
 		const v = a.arguments[0];
 		if (v?.type === "SpreadElement" || v?.type === "ArgumentPlaceholder")
 			return src.fail(v, "unsupported argument");
-		if (to && cb.result === 0)
+		if (to && cb.rsp.msg.k === "record")
 			src.fail(a, `${cb.callee.name} returns no value`);
 		checkSvId(src, label.label, label.label.name, "call label");
 		this.label(label.label.name, label.label);
@@ -1845,8 +1854,8 @@ export class BodyCompiler {
 		return out;
 	}
 
-	/** Result width of a sub-FSM: known once it was inlined, else compiled once in a probe. */
-	private resultWidth(m: FsmMethod): number {
+	/** Result type of a sub-FSM: known once inlined, else inferred once by a probe. */
+	private resultType(m: FsmMethod): Ty | null {
 		const known = this.shared.results.get(m.node);
 		if (known !== undefined) return known;
 		const decls = this.paramText(m);
@@ -1872,25 +1881,37 @@ export class BodyCompiler {
 		);
 		const probe = unit.group?.methods[0];
 		if (probe) new BodyCompiler(unit, this.shared).compile(probe);
-		return this.shared.results.get(m.node) ?? 0;
+		return this.shared.results.get(m.node) ?? null;
 	}
 
 	/** Write and parse the server of a Caller, then connect its channel ports (§5.4).
 	 *  A result nobody reads is dropped: the response becomes a bare token. */
 	private serve(cb: CallerBinding) {
 		const m = cb.callee;
-		if (cb.result > 0 && !cb.rsp.rx.reads.has("data")) {
+		if (cb.rsp.msg.k === "data" && !cb.rsp.rx.reads.has("data")) {
 			cb.rsp.msg.k = "record";
 			cb.rsp.msg.fields = [];
 		}
-		const result = cb.rsp.msg.fields[0]?.width ?? 0;
+		// Synthetic code needs the actual nominal types, including ones reached
+		// through an imported bundle or returned from a nested field.
+		const types = new Map<string, NamedType>();
+		const typeArg = (t: Ty): string => {
+			if (!t.dtype) return String(t.width);
+			let name = `__type_${types.size}`;
+			while (m.group.unit.types.has(name) || types.has(name)) name += "_";
+			types.set(name, t.dtype);
+			return name;
+		};
+		const response = cb.rsp.msg.fields[0];
+		const result = response && typeArg(response);
 		const decls = this.paramText(m);
 		const args = cb.args;
 		const conn = [
 			...cb.bound,
 			...args.map((a) => `${a.name}: arg_${a.name}.val`),
 		].join(", ");
-		const record = `{ ${args.map((a) => `${a.name}: ${a.width}`).join(", ")} }`;
+		const typedArgs = args.map((a) => ({ name: a.name, type: typeArg(a) }));
+		const record = `{ ${typedArgs.map((a) => `${a.name}: ${a.type}`).join(", ")} }`;
 		const text = [
 			"@FsmGroup",
 			"export class __Caller {",
@@ -1901,12 +1922,12 @@ export class BodyCompiler {
 			...cb.bound.map((n) => `    ${decls.get(n)},`),
 			"    // call",
 			`    req = PopPort(${args.length > 0 ? record : "{}"}),`,
-			`    rsp = PushPort(${result > 0 ? result : "{}"}),`,
+			`    rsp = PushPort(${result ?? "{}"}),`,
 			"  }) {",
-			...args.map((a) => `    const arg_${a.name} = Dff(${a.width});`),
-			...(result > 0 ? [`    const result = Dff(${result});`] : []),
+			...typedArgs.map((a) => `    const arg_${a.name} = Dff(${a.type});`),
+			...(result ? [`    const result = Dff(${result});`] : []),
 			...(args.length > 0 ? ["    let m;"] : []),
-			...(result > 0 ? ["    let r;"] : []),
+			...(result ? ["    let r;"] : []),
 			"    while (true) {",
 			...(args.length > 0
 				? [
@@ -1915,8 +1936,8 @@ export class BodyCompiler {
 						"      Load: await Wait(ALWAYS_1);",
 					]
 				: ["      Idle: await req.pop();"]),
-			`      Run: ${result > 0 ? "r = " : ""}await ${m.group.name}.${m.name}({ ${conn} });`,
-			...(result > 0
+			`      Run: ${result ? "r = " : ""}await ${m.group.name}.${m.name}({ ${conn} });`,
+			...(result
 				? ["      result.set(r);", "      Done: await rsp.push(result.val);"]
 				: ["      Done: await rsp.push();"]),
 			"    }",
@@ -1927,6 +1948,7 @@ export class BodyCompiler {
 		const unit = parseSynthetic(
 			new Src(`${this.unit.src.file} (Caller ${cb.name})`, text),
 			m.group.unit,
+			types,
 		);
 		const server = unit.group?.methods[0];
 		if (server) this.servers.push(server);
@@ -2015,7 +2037,7 @@ export class BodyCompiler {
 						this.src.fail(v.node, `every return of ${name} gives a value`);
 				fall.miss = `a path reaches the end of ${name} without return <value>`;
 			}
-			this.shared.results.set(node, valued ? (ret.width ?? 0) : 0);
+			this.shared.results.set(node, ret.type ?? null);
 		} finally {
 			Object.assign(this, saved);
 			this.stack.pop();
@@ -2040,17 +2062,13 @@ export class BodyCompiler {
 		const v = s.argument;
 		this.touched = [];
 		if (v) {
-			const sig = evalSig(
-				this.ecx,
-				v,
-				r.width === undefined ? {} : { width: r.width },
-			);
-			r.width ??= sig.width;
+			const sig = evalSig(this.ecx, v, r.type);
+			r.type ??= { width: sig.width, dtype: sig.dtype };
 			const res = r.result;
 			if (res && res.width === 0) {
 				res.sv = sig.sv;
 				res.width = sig.width;
-				res.enum = sig.enum;
+				res.dtype = sig.dtype;
 			} else if (res && svText(res.sv) !== svText(sig.sv))
 				src.fail(
 					v,
