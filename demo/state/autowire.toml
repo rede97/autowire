@@ -61,3 +61,7 @@ mjs = "fsm/reply_ctl.mjs"
 # §2.10 packed structs, typed handshakes and a plain logic wrapper
 [fsm.packet_ctl]
 mjs = "fsm/packet_ctl.mjs"
+
+# §2.2.1 shared TypeScript port interfaces; tx_ports.ts has no RTL of its own
+[fsm.typed_tx]
+ts = "fsm/typed_tx.ts"

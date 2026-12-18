@@ -117,7 +117,7 @@ test("plugin fsm run writes plugins_dir/fsm and is incremental", async () => {
 		const out = join(ws, "gen/plugins/fsm");
 		const counter = await compileDemo("fsm/counter_ctl.mjs");
 		expect(readFileSync(join(out, "CounterCtl.sv"), "utf8")).toBe(counter.sv);
-		readFileSync(join(ws, ".autowire/dsl/fsm/dsl.mjs"));
+		readFileSync(join(ws, ".autowire/dsl/fsm/dsl.ts"));
 		expect(run().stdout.toString()).toContain("fsm: outputs unchanged");
 
 		// A later source failing must also leave the earlier, changed source alone.
@@ -189,7 +189,7 @@ test("plugin fsm run writes plugins_dir/fsm and is incremental", async () => {
 test("an enum carried only by a bundled channel still needs its SV package", () => {
 	const ws = mkdtempSync(join(tmpdir(), "aw-fsm-bundle-"));
 	try {
-		const dsl = 'from "./.autowire/dsl/fsm/dsl.mjs";';
+		const dsl = 'from "./.autowire/dsl/fsm/dsl.ts";';
 		writeFileSync(
 			join(ws, "autowire.toml"),
 			'[workspace]\nname = "design"\n[fsm.main]\nmjs = "main.mjs"\n',
@@ -812,7 +812,7 @@ async chain_ctl({
 
 test("@Fsm({ pkg }) puts the state enum and action struct into another file's @SvEnum package", () => {
 	const ws = mkdtempSync(join(tmpdir(), "aw-fsm-pkg-"));
-	const dsl = 'from "../.autowire/dsl/fsm/dsl.mjs";';
+	const dsl = 'from "../.autowire/dsl/fsm/dsl.ts";';
 	const ctl = (
 		second: string,
 	) => `import { FsmGroup, Fsm, Input, Output, Wait } ${dsl}

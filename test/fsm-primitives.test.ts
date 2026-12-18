@@ -33,7 +33,7 @@ async controller({
 
 test("imported aliases preserve enum type and bit width through a guarded wait", async () => {
 	const sv =
-		await compileText(`import { Wait as Until, Wire as Net } from "./dsl.mjs";
+		await compileText(`import { Wait as Until, Wire as Net } from "./dsl.ts";
 @SvEnum({ pkg: "msg_pkg" })
 class Op { static IDLE = 0; static READ = 1; }
 @FsmGroup

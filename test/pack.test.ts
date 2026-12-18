@@ -107,12 +107,23 @@ describe("wishbone dsl cache", () => {
 			);
 			await Bun.write(target, "// hand-edited garbage\n");
 
+			const fsm = join(wishboneDslDir(root), "fsm");
+			const old = ["dsl.mjs", "dsl.d.ts", "dsl.d.mts"].map((f) => join(fsm, f));
+			for (const file of old)
+				await Bun.write(file, "// obsolete generated file\n");
+
 			// Second run: dir exists (freshDir false) but the stale file is still
 			// overwritten back to the embedded pack bytes.
 			const second = await ensureWishboneDsl(root);
 			expect(second.freshDir).toBe(false);
 			const restored = await Bun.file(target).text();
 			expect(restored).toBe(new TextDecoder().decode(entry.bytes));
+			for (const file of old) expect(await Bun.file(file).exists()).toBe(false);
+			expect(await Bun.file(join(fsm, "dsl.ts")).text()).toBe(
+				await Bun.file(
+					join(import.meta.dir, "../src/plugins/fsm/dsl.ts"),
+				).text(),
+			);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

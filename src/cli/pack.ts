@@ -9,13 +9,29 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { chmod, mkdir, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 export type PackedFile = { path: string; bytes: Uint8Array };
 
 const ROOTS = ["docs", "demo"] as const;
+
+declare const AUTOWIRE_BUNDLED: true | undefined;
+
+/** The same relative paths work in the checkout, the pack and .autowire/. */
+async function collectDsl(root: string, out: PackedFile[]) {
+	for (const source of [
+		"wishbone-bus/dsl.ts",
+		"wishbone-regfile/dsl.ts",
+		"wishbone-regfile/layout.ts",
+		"fsm/dsl.ts",
+	]) {
+		const file = Bun.file(join(root, "src/plugins", source));
+		if (await file.exists())
+			out.push({ path: `dsl/${source}`, bytes: await file.bytes() });
+	}
+}
 
 function skip(path: string, ipFiles?: ReadonlySet<string>): boolean {
 	const parts = path.split("/");
@@ -68,23 +84,7 @@ export async function collectPackFiles(root: string): Promise<PackedFile[]> {
 	const contract = Bun.file(join(root, "AGENTS.md"));
 	if (await contract.exists())
 		out.push({ path: "AGENTS.md", bytes: await contract.bytes() });
-	// DSL sources for standalone SoT authoring (init writes them under dsl/;
-	// relative imports between them stay valid). Closure of wishbone-bus/dsl.ts,
-	// plus the fsm builtins (.mjs no-ops + .d.ts; the fsm compiler never runs them).
-	for (const dsl of [
-		"src/plugins/wishbone-bus/dsl.ts",
-		"src/plugins/wishbone-regfile/dsl.ts",
-		"src/plugins/wishbone-regfile/layout.ts",
-		"src/plugins/fsm/dsl.mjs",
-		"src/plugins/fsm/dsl.d.ts",
-	]) {
-		const f = Bun.file(join(root, dsl));
-		if (await f.exists())
-			out.push({
-				path: dsl.replace(/^src\/plugins\//, "dsl/"),
-				bytes: await f.bytes(),
-			});
-	}
+	await collectDsl(root, out);
 	out.sort((a, b) => a.path.localeCompare(b.path));
 	rewriteDemoDslImports(out);
 	await applyDemoPatches(root, out);
@@ -291,12 +291,12 @@ let packCache: Promise<PackedFile[]> | null = null;
  *  dev fallback walks the whole docs/+demo/ tree (too slow to repeat per call). */
 export function loadPack(): Promise<PackedFile[]> {
 	packCache ??= (async () => {
-		// Lazy: the generated module is a multi-MB string literal; importing
-		// it statically would decode it on every cold start.
+		// A previous release build can leave a stale generated blob in a checkout.
+		if (typeof AUTOWIRE_BUNDLED === "undefined")
+			return collectPackFiles(join(import.meta.dir, "..", ".."));
+		// Release-only module: it need not exist in a fresh dev checkout.
 		const { docPackB64 } = await import("./doc-pack.generated.ts");
-		const b64 = docPackB64();
-		if (b64) return decodePack(Buffer.from(b64, "base64"));
-		return collectPackFiles(join(import.meta.dir, "..", ".."));
+		return decodePack(Buffer.from(docPackB64(), "base64"));
 	})();
 	return packCache;
 }
@@ -318,14 +318,27 @@ export type DslHeal = { files: string[]; freshDir: boolean };
  *  files are tiny; an unconditional rewrite is simpler than a byte compare and
  *  has no stale-cache failure mode. */
 export async function ensureWishboneDsl(root: string): Promise<DslHeal> {
-	const pack = await loadPack();
-	const freshDir = !existsSync(wishboneDslDir(root));
+	// A dev plugin invocation needs four small files, not every demo and manual.
+	const entries: PackedFile[] = [];
+	if (typeof AUTOWIRE_BUNDLED === "undefined" && !packCache)
+		await collectDsl(join(import.meta.dir, "..", ".."), entries);
+	else
+		for (const f of await loadPack())
+			if (f.path.startsWith("dsl/")) entries.push(f);
+	const dir = wishboneDslDir(root);
+	const freshDir = !existsSync(dir);
 	const files: string[] = [];
-	for (const f of pack.filter((f) => f.path.startsWith("dsl/"))) {
-		const target = join(wishboneDslDir(root), f.path.slice("dsl/".length));
+	for (const f of entries) {
+		const target = join(dir, f.path.slice("dsl/".length));
 		await mkdir(dirname(target), { recursive: true });
 		await Bun.write(target, f.bytes);
 		files.push(target);
+	}
+	if (!freshDir) {
+		for (const old of ["dsl.mjs", "dsl.d.ts", "dsl.d.mts"]) {
+			const path = join(dir, "fsm", old);
+			if (existsSync(path)) await rm(path, { force: true });
+		}
 	}
 	return { files, freshDir };
 }

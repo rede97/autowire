@@ -47,7 +47,7 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 
 ## 4. 进程拆分与写法
 
-从 `.autowire/dsl/fsm/dsl.mjs` 按需具名导入 `Wait` 和 `Wire`。`Wait` 只接受一个 1 位条件：等低电平写 `await Wait(!busy)`，等多位状态码写 `await Wait(status === RdiState.ACTIVE)`。
+从 `.autowire/dsl/fsm/dsl.ts` 按需具名导入 `Wait` 和 `Wire`。`Wait` 只接受一个 1 位条件：等低电平写 `await Wait(!busy)`，等多位状态码写 `await Wait(status === RdiState.ACTIVE)`。多层流程共用端口时，可在 `.ts` 里声明端口接口，用 `async main(p: MainPorts)` 和 `Run: await this.sub(p)` 按名传递，不改变扁平端口名。
 
 判断边界：A 等待期间，B 是否还要独立走过几个状态？需要就拆成两个实例；否则优先写一个 `@Fsm`。例如 `await Wait(done | err)` 后接 `if (err)`，同拍完成和出错时走错误分支。这里没有后台任务，也不会保留落选的事件。两路完成脉冲可能错拍时，不能改用 `done_a & done_b` 等待，须显式保存先到的事件。见 [状态机 DSL §6.3](../state/async-fsm.md#63-多条件等待与并行握手的边界)。
 

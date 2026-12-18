@@ -1,4 +1,4 @@
-import { Chan, Dff, Fsm, FsmGroup, Input, Instance, Output, PopPort, PushPort, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Chan, Dff, Fsm, FsmGroup, Input, Instance, Output, PopPort, PushPort, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 import { DumpCheck } from "./dump_check.mjs";
 
 /** The dump scan of dump_check.mjs as a server process: the client and the

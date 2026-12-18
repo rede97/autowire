@@ -1,4 +1,4 @@
-import { Caller, Dff, Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Caller, Dff, Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 
 @FsmGroup
 export class RegMgr {

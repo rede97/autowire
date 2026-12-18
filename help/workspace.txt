@@ -16,6 +16,8 @@ Shared by deps / web / cli for the RTL universe:
                         sim id, module keeps its aw-tb-mod name; no .autowire/connect XML)
   [wishbone.<source>]   wishbone SoT file: ts=; optional exports=[]; omit = all
                         RegfileDef and/or BusDef exports (types stay separate)
+  [fsm.<source>]        FSM source: mjs="file.mjs" or ts="file.ts" (not both);
+                        optional split= and dir=. Parsed, never executed. See help fsm.
   [plugins.wishbone]    packed software: export= Excel (bus_regfiles.xlsx: field sheets regfile_<sheet> +
                         one indented Address Map sheet bus_map_<bus> per bus tree);
                         c= C dir (regfile/<sheet>.h + bus/<bus>_map.h + <name>.h;

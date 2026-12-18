@@ -1,4 +1,4 @@
-import { Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 
 @FsmGroup
 export class LoopCtl {

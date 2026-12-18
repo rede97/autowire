@@ -94,6 +94,15 @@ class Scope {
 	get(name: string): Binding | undefined {
 		return this.map.get(name) ?? this.parent?.get(name);
 	}
+
+	/** The formal names stay private to the object unless explicitly destructured. */
+	forMethod(m: FsmMethod): Scope {
+		const handle = m.typed?.handle;
+		if (!handle) return this;
+		const scope = new Scope();
+		scope.map.set(handle, { k: "ports", params: m.params, fields: this.map });
+		return scope;
+	}
 }
 
 /** A call the compiler inlines: a sub-FSM (`this.m({...})`) or an interface method (`x.m(a)`). */
@@ -392,6 +401,7 @@ export class BodyCompiler {
 		this.group = m.group;
 		this.methodName = m.name;
 		for (const [name, p] of m.params) this.scope.map.set(name, p);
+		this.scope = this.scope.forMethod(m);
 		for (const p of m.ports)
 			for (const n of portNames(p)) this.claim(n, p.node);
 		const stmts = m.node.body.body;
@@ -532,6 +542,11 @@ export class BodyCompiler {
 			return undefined;
 		const base = this.ref(e.object);
 		const f = e.property.name;
+		if (base?.k === "ports")
+			return (
+				base.fields.get(f) ??
+				this.src.fail(e.property, `port object has no field ${f}`)
+			);
 		if (base?.k === "iface") {
 			const field = base.fields.get(f);
 			if (!field && base.cls.k === "bundle")
@@ -576,6 +591,31 @@ export class BodyCompiler {
 		}
 		if (d.kind !== "const") src.fail(d, "declare signals with const (§2.4)");
 		for (const x of d.declarations) {
+			if (x.id.type === "ObjectPattern" && x.init?.type === "Identifier") {
+				const obj = this.scope.get(x.init.name);
+				if (obj?.k !== "ports")
+					return src.fail(
+						x.init,
+						"only a typed port object can be destructured",
+					);
+				for (const p of x.id.properties) {
+					if (
+						p.type !== "ObjectProperty" ||
+						p.computed ||
+						p.key.type !== "Identifier" ||
+						p.value.type !== "Identifier"
+					)
+						return src.fail(
+							p,
+							"destructure ports by name: const { go, done } = p",
+						);
+					const field = obj.fields.get(p.key.name);
+					if (!field)
+						return src.fail(p.key, `port object has no field ${p.key.name}`);
+					this.scope.map.set(p.value.name, field);
+				}
+				continue;
+			}
 			if (x.id.type !== "Identifier")
 				return src.fail(x.id, "destructuring is not supported");
 			const name = x.id.name;
@@ -695,6 +735,32 @@ export class BodyCompiler {
 		}
 	}
 
+	/** Forward only the requested names. Keep the actual bindings so an unused
+	 *  field is not counted as a read, and all writes reach the same driver. */
+	private forwarded(arg: Node | undefined, target: FsmMethod, module: boolean) {
+		const obj =
+			arg?.type === "Identifier" ? this.scope.get(arg.name) : undefined;
+		if (obj?.k !== "ports") return undefined;
+		for (const [name, want] of target.params) {
+			const got = obj.params.get(name);
+			if (!got)
+				return this.src.fail(
+					arg,
+					`port object is missing ${name} for ${target.name}`,
+				);
+			if (
+				want.k === "iface" ||
+				got.k === "iface" ||
+				!bundleFieldMatches(want, got, module)
+			)
+				this.src.fail(
+					arg,
+					`incompatible port ${name} of ${target.name}: expected ${KIND_TEXT[want.k] ?? "interface"} (${shapeOf(want)})`,
+				);
+		}
+		return obj.fields;
+	}
+
 	/** `Instance(this.m | Group.m, { port: ..., ... })`: an independent process (§5.3). */
 	private instance(e: Expression & { type: "CallExpression" }) {
 		const src: Src = this.src;
@@ -703,7 +769,7 @@ export class BodyCompiler {
 		if (
 			!target ||
 			e.arguments.length !== 2 ||
-			conns?.type !== "ObjectExpression"
+			(conns?.type !== "ObjectExpression" && conns?.type !== "Identifier")
 		)
 			return src.fail(
 				e,
@@ -725,9 +791,20 @@ export class BodyCompiler {
 			conn: [],
 		};
 		this.claim(inst.name, e);
-		const given = this.args(conns, target.name, [...target.params.keys()]);
-		for (const [name, p] of target.params)
-			this.connectParam(inst, p, given.get(name) as Expression, "connect");
+		if (conns.type === "Identifier") {
+			const fields = this.forwarded(conns, target, true);
+			if (!fields)
+				return src.fail(
+					conns,
+					"Instance expects a port object or named connections",
+				);
+			for (const [name, p] of target.params)
+				this.connect(inst, p as Port, conns, fields.get(name));
+		} else {
+			const given = this.args(conns, target.name, [...target.params.keys()]);
+			for (const [name, p] of target.params)
+				this.connectParam(inst, p, given.get(name) as Expression, "connect");
+		}
 		this.insts.push(inst);
 	}
 
@@ -1570,7 +1647,7 @@ export class BodyCompiler {
 			ty?: Ty & { fields?: Map<string, number> },
 		) => {
 			const width = ty?.width;
-			const lb = v.type === "Identifier" ? this.scope.get(v.name) : undefined;
+			const lb = this.ref(v);
 			if (lb?.k === "let") {
 				if (lb.src && ty && !sameType(lb.src, ty))
 					src.fail(
@@ -1627,6 +1704,14 @@ export class BodyCompiler {
 			return { scope, checks };
 		}
 		const arg = call.arguments[0];
+		if (call.arguments.length === 1) {
+			const fields = this.forwarded(arg, c.m, false);
+			if (fields) {
+				for (const key of c.m.params.keys())
+					scope.map.set(key, fields.get(key) as Binding);
+				return { scope: scope.forMethod(c.m), checks };
+			}
+		}
 		if (call.arguments.length !== 1 || arg?.type !== "ObjectExpression")
 			return src.fail(
 				call,
@@ -1671,7 +1756,7 @@ export class BodyCompiler {
 					calleeSrc.fail(p.node, `${pname} of ${name} is never used`);
 			});
 		}
-		return { scope, checks };
+		return { scope: scope.forMethod(c.m), checks };
 	}
 
 	/** `const reg = Caller(this.sub, { bound })`: channels and an instance of a
@@ -1684,7 +1769,12 @@ export class BodyCompiler {
 		const src: Src = this.src;
 		const [t, binds, extra] = init.arguments;
 		const callee = t?.type === "MemberExpression" ? this.method(t) : undefined;
-		if (!callee || extra || (binds && binds.type !== "ObjectExpression"))
+		const fields = callee && this.forwarded(binds, callee, true);
+		if (
+			!callee ||
+			extra ||
+			(binds && binds.type !== "ObjectExpression" && !fields)
+		)
 			return src.fail(init, "Caller(this.sub | Group.sub, { port: ..., ... })");
 		if (!callee.sub)
 			src.fail(
@@ -1718,7 +1808,7 @@ export class BodyCompiler {
 		}
 		const args: MsgField[] = [];
 		for (const [pname, p] of callee.params) {
-			if (given.has(pname)) continue;
+			if (fields || given.has(pname)) continue;
 			if (p.k !== "input")
 				src.fail(
 					binds ?? init,
@@ -1760,6 +1850,11 @@ export class BodyCompiler {
 		rsp.tx.byInst = inst;
 		const bound: string[] = [];
 		for (const [pname, p] of callee.params) {
+			if (fields && binds) {
+				bound.push(pname);
+				this.connect(inst, p as Port, binds, fields.get(pname));
+				continue;
+			}
 			const v = given.get(pname);
 			if (!v) continue;
 			bound.push(pname);
@@ -1854,6 +1949,24 @@ export class BodyCompiler {
 		return out;
 	}
 
+	/** Typed declarations have no parameter source text to splice into the
+	 *  generated Caller method. Instantiate them from the owning interface. */
+	private typedParams(m: FsmMethod, target: FsmMethod, names: string[]) {
+		if (!m.typed || !names.length) return;
+		const params = new Map<string, Port | Iface>();
+		const ports: Port[] = [];
+		for (const name of names) {
+			const make = m.typed.schema.fields.get(name);
+			if (!make) return this.src.fail(m.node, `unknown interface port ${name}`);
+			const p = make();
+			params.set(name, p);
+			ports.push(p);
+		}
+		for (const [key, value] of target.params) params.set(key, value);
+		target.params = params;
+		target.ports.unshift(...ports);
+	}
+
 	/** Result type of a sub-FSM: known once inlined, else inferred once by a probe. */
 	private resultType(m: FsmMethod): Ty | null {
 		const known = this.shared.results.get(m.node);
@@ -1865,7 +1978,7 @@ export class BodyCompiler {
 			"export class __Probe {",
 			"  @Fsm",
 			"  async __probe({",
-			...names.map((n) => `    ${decls.get(n)},`),
+			...(m.typed ? [] : names.map((n) => `    ${decls.get(n)},`)),
 			"  }) {",
 			"    while (true) {",
 			`      Run: await ${m.group.name}.${m.name}({ ${names.join(", ")} });`,
@@ -1880,7 +1993,10 @@ export class BodyCompiler {
 			m.group.unit,
 		);
 		const probe = unit.group?.methods[0];
-		if (probe) new BodyCompiler(unit, this.shared).compile(probe);
+		if (probe) {
+			this.typedParams(m, probe, names);
+			new BodyCompiler(unit, this.shared).compile(probe);
+		}
 		return this.shared.results.get(m.node) ?? null;
 	}
 
@@ -1918,8 +2034,9 @@ export class BodyCompiler {
 			`  /** Caller server of ${m.name}: one call per request (generated, §5.4). */`,
 			"  @Fsm",
 			`  async ${cb.inst.module}({`,
-			...(cb.bound.length > 0 ? ["    // bound ports"] : []),
-			...cb.bound.map((n) => `    ${decls.get(n)},`),
+			...(cb.bound.length && !m.typed
+				? ["    // bound ports", ...cb.bound.map((n) => `    ${decls.get(n)},`)]
+				: []),
 			"    // call",
 			`    req = PopPort(${args.length > 0 ? record : "{}"}),`,
 			`    rsp = PushPort(${result ?? "{}"}),`,
@@ -1951,7 +2068,10 @@ export class BodyCompiler {
 			types,
 		);
 		const server = unit.group?.methods[0];
-		if (server) this.servers.push(server);
+		if (server) {
+			this.typedParams(m, server, cb.bound);
+			this.servers.push(server);
+		}
 		for (const [port, c, end] of [
 			["req", cb.req, cb.req.rx],
 			["rsp", cb.rsp, cb.rsp.tx],

@@ -1,4 +1,4 @@
-import { Bundle, Dff, Fsm, FsmGroup, Input, Output, SvEnum, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Bundle, Dff, Fsm, FsmGroup, Input, Output, SvEnum, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 
 @SvEnum({ pkg: "reply_pkg", prefix: "K", width: 8, onehot: true })
 export class RplKind {

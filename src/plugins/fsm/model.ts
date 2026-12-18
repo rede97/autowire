@@ -221,6 +221,11 @@ export interface LetBinding {
 }
 
 export type Binding =
+	| {
+			k: "ports";
+			params: FsmMethod["params"];
+			fields: ReadonlyMap<string, Binding>;
+	  }
 	| InputPort
 	| OutputPort
 	| DffReg
@@ -465,6 +470,13 @@ export interface IfaceClass {
 	methods: Map<string, ClassMethod>;
 }
 
+/** TypeScript interface fields construct fresh mutable port state for each method. */
+export interface PortSchema {
+	k: "schema";
+	name: string;
+	fields: Map<string, () => Port>;
+}
+
 /** An @Fsm method (a module) or an undecorated one (a sub-FSM, inlined at each call). */
 export interface FsmMethod {
 	node: ClassMethod;
@@ -472,6 +484,8 @@ export interface FsmMethod {
 	comment: string[];
 	/** Parameter name → its port, or the interface it declares. */
 	params: Map<string, Port | Iface>;
+	/** A handle is lexical only: `p.go` still declares the flat SV port `go`. */
+	typed?: { schema: PortSchema; handle?: string };
 	/** Flat module ports in declaration order. */
 	ports: Port[];
 	options: FsmOptions;
@@ -492,7 +506,7 @@ export interface Group {
 	unit: Unit;
 }
 
-/** One parsed .mjs file: what its names stand for. */
+/** One parsed FSM source: what its names stand for. */
 export interface Unit {
 	src: Src;
 	abs: string;
@@ -502,6 +516,7 @@ export interface Unit {
 	packages: Map<string, SvPkg>;
 	/** @FsmPort classes and Bundle consts by local name. */
 	ifaces: Map<string, IfaceClass>;
+	schemas: Map<string, PortSchema>;
 	/** @SvEnum and @SvStruct declarations, including imported aliases. */
 	types: Map<string, NamedType>;
 	/** Only declarations owned by this file generate packages here. */
@@ -510,5 +525,5 @@ export interface Unit {
 	groups: Map<string, Group>;
 	/** The file's own @FsmGroup class. */
 	group?: Group;
-	exports: Map<string, Group | IfaceClass | SvPkg | NamedType>;
+	exports: Map<string, Group | IfaceClass | SvPkg | NamedType | PortSchema>;
 }

@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 
 /** Counter control blocks. */
 @FsmGroup

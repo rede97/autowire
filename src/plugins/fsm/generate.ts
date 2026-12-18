@@ -1,4 +1,4 @@
-// `plugin fsm run`: compile every [fsm.<id>] mjs= source into
+// `plugin fsm run`: compile every [fsm.<id>] mjs= or ts= source into
 // plugins_dir/fsm/<Group>.sv (docs/state/async-fsm.md §11).
 
 import { mkdir, readFile } from "node:fs/promises";
@@ -221,9 +221,9 @@ export async function compileFsm(
 	};
 }
 
-/** Where the materialized DSL lives (src/plugins/fsm/dsl.mjs in the pack). */
+/** Both .ts and .mjs sources import this compiler-only TypeScript header. */
 export function fsmDslPath(root: string): string {
-	return join(root, ".autowire", "dsl", "fsm", "dsl.mjs");
+	return join(root, ".autowire", "dsl", "fsm", "dsl.ts");
 }
 
 async function planOutputs(ws: WorkspaceConfig, only: string | undefined) {
@@ -234,7 +234,7 @@ async function planOutputs(ws: WorkspaceConfig, only: string | undefined) {
 	const parsed = new Sources(ws.root, fsmDslPath(ws.root));
 	const norm = (p: string) =>
 		process.platform === "win32" ? p.toLowerCase() : p;
-	const registered = new Set(ws.fsmSources.map((s) => norm(s.mjs)));
+	const registered = new Set(ws.fsmSources.map((s) => norm(s.source)));
 	const groups = new Map<string, string>();
 	const pkgs = new Map<string, string>();
 	// Every source compiles: @Fsm({ pkg }) parts of one file land in another file's package.
@@ -246,8 +246,8 @@ async function planOutputs(ws: WorkspaceConfig, only: string | undefined) {
 		g: CompiledGroup;
 	}[] = [];
 	for (const s of ws.fsmSources) {
-		const g = await compileFsm(parsed, s.mjs);
-		const file = parsed.file(s.mjs);
+		const g = await compileFsm(parsed, s.source);
+		const file = parsed.file(s.source);
 		for (const t of [...g.instantiates, ...g.typeFiles])
 			if (!registered.has(norm(t)))
 				throw new Error(

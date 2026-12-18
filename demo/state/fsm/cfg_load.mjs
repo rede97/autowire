@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, FsmPort, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, FsmPort, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 
 /** Register read port: a request pulse with the address, then data with ack. */
 @FsmPort

@@ -1,5 +1,5 @@
-// Front end: parse the .mjs, resolve imports (the fsm DSL, other fsm sources),
-// read the @FsmGroup class, @FsmPort interfaces and the method ports (§2.2, §2.6).
+// Front end: parse the .mjs or .ts, resolve imports (the fsm DSL, other fsm sources),
+// read the @FsmGroup class, port interfaces and the method ports (§2.2, §2.6).
 
 import { dirname, resolve } from "node:path";
 import type { parse as babelParse } from "@babel/parser";
@@ -13,6 +13,7 @@ import type {
 import { intLit, widthLit } from "./expr.ts";
 import type {
 	DffReg,
+	FsmMethod,
 	FsmOptions,
 	Group,
 	HsPort,
@@ -28,6 +29,11 @@ import type {
 	Unit,
 } from "./model.ts";
 import { checkSvId, FsmError, type Src, upperSnake } from "./source.ts";
+import {
+	resolveSchemas,
+	type SchemaDecls,
+	typedParameter,
+} from "./ts-ports.ts";
 
 const BUILTINS: Record<string, true> = {
 	FsmGroup: true,
@@ -83,7 +89,9 @@ function parseText(src: Src): File {
 		return parser(src.text, {
 			sourceType: "module",
 			sourceFilename: src.file,
-			plugins: ["decorators"],
+			plugins: src.file.endsWith(".ts")
+				? ["decorators", "typescript"]
+				: ["decorators"],
 		});
 	} catch (e) {
 		const msg = (e instanceof Error ? e.message : String(e)).replace(
@@ -112,6 +120,7 @@ const emptyUnit = (src: Src, abs: string): Unit => ({
 	builtins: new Map(),
 	packages: new Map(),
 	ifaces: new Map(),
+	schemas: new Map(),
 	types: new Map(),
 	ownTypes: [],
 	groups: new Map(),
@@ -127,10 +136,15 @@ export async function parseUnit(
 	parser ??= (await import("@babel/parser")).parse;
 	const file = parseText(src);
 	const unit = emptyUnit(src, o.abs);
+	// A type-only Dff import describes ports, but does not declare a Dff() builtin.
+	const portTypes = src.file.endsWith(".ts")
+		? new Map<string, string>()
+		: undefined;
 	// Imports first, as ES hoists them: classes below resolve the names they bring.
 	for (const stmt of file.program.body)
-		if (stmt.type === "ImportDeclaration") await importDecl(unit, stmt, o);
-	fillUnit(unit, file);
+		if (stmt.type === "ImportDeclaration")
+			await importDecl(unit, stmt, o, portTypes);
+	fillUnit(unit, file, portTypes);
 	return unit;
 }
 
@@ -147,6 +161,7 @@ export function parseSynthetic(
 		if (!unit.builtins.has(k)) unit.builtins.set(k, v);
 	for (const [k, v] of from.packages) unit.packages.set(k, v);
 	for (const [k, v] of from.ifaces) unit.ifaces.set(k, v);
+	for (const [k, v] of from.schemas) unit.schemas.set(k, v);
 	for (const [k, v] of from.types) unit.types.set(k, v);
 	if (extraTypes) for (const [k, v] of extraTypes) unit.types.set(k, v);
 	for (const [k, v] of from.groups) unit.groups.set(k, v);
@@ -157,8 +172,9 @@ export function parseSynthetic(
 const TOP_CONST =
 	"top-level declarations are const x = Bundle({ ... }) or const x = SvPackage(...)";
 
-function fillUnit(unit: Unit, file: File) {
+function fillUnit(unit: Unit, file: File, portTypes?: Map<string, string>) {
 	const src: Src = unit.src;
+	let schemas: SchemaDecls | undefined;
 	// Typedefs (null) and enum members (their class) share the package namespace.
 	const names = new Map<string, string | null>();
 	function claim(t: NamedType, member?: string) {
@@ -191,8 +207,16 @@ function fillUnit(unit: Unit, file: File) {
 		if (exported && (stmt.specifiers.length > 0 || stmt.source))
 			src.fail(
 				stmt,
-				"export a declaration: export class ... / export const ...",
+				"export a declaration: export class ... / export const ... / export interface ...",
 			);
+		if (decl?.type === "TSInterfaceDeclaration") {
+			const name = decl.id.name;
+			schemas ??= new Map();
+			if (schemas.has(name) || unit.schemas.has(name))
+				src.fail(decl.id, `port interface ${name} is declared twice`);
+			schemas.set(name, { decl, exported });
+			continue;
+		}
 		if (decl?.type === "VariableDeclaration") {
 			const [x, extra] = decl.declarations;
 			const init = x?.init;
@@ -220,7 +244,12 @@ function fillUnit(unit: Unit, file: File) {
 		if (decl?.type !== "ClassDeclaration")
 			return src.fail(
 				stmt,
-				"the top level holds imports, Bundle / SvPackage consts, @SvEnum / @SvStruct / @FsmPort classes and one @FsmGroup class",
+				"the top level holds imports, port interfaces, Bundle / SvPackage consts, @SvEnum / @SvStruct / @FsmPort classes and one @FsmGroup class",
+			);
+		if (decl.typeParameters || decl.implements || decl.declare || decl.abstract)
+			src.fail(
+				decl,
+				"fsm classes do not take type parameters, implements, declare or abstract",
 			);
 		const decos = decl.decorators ?? [];
 		const deco = decos[0]?.expression;
@@ -260,6 +289,40 @@ function fillUnit(unit: Unit, file: File) {
 		if (groupDecl) src.fail(stmt, "one @FsmGroup class per file");
 		groupDecl = { decl, outer: stmt, exported, deco };
 	}
+	// Resolve interfaces after all named hardware types, before any method uses them.
+	if (schemas) {
+		for (const [name, { decl }] of schemas) {
+			if (
+				name === groupDecl?.decl.id?.name ||
+				unit.groups.has(name) ||
+				unit.builtins.has(name) ||
+				portTypes?.has(name) ||
+				unit.types.has(name) ||
+				unit.ifaces.has(name) ||
+				unit.packages.has(name)
+			)
+				src.fail(
+					decl.id,
+					`port interface ${name} conflicts with another declaration`,
+				);
+		}
+		resolveSchemas(unit, schemas, (node, name, callee, a0, opts) => {
+			checkPortName(src, node, name);
+			const kind =
+				portTypes?.get(callee.name) ?? unit.builtins.get(callee.name);
+			if (!kind || !Object.hasOwn(PORT_KINDS, kind))
+				return src.fail(
+					callee,
+					`unknown port type ${callee.name}; import Input, Output, Dff, PushPort or PopPort from the fsm DSL`,
+				);
+			const port = portDecl(src, kind, name, a0, opts, node, (n) =>
+				tyOf(unit, n),
+			);
+			const group = portGroup(src, node);
+			if (group.length) port.group = group;
+			return port;
+		});
+	}
 	if (groupDecl) {
 		const g = group(
 			unit,
@@ -278,14 +341,20 @@ async function importDecl(
 	unit: Unit,
 	stmt: Node & { type: "ImportDeclaration" },
 	o: { abs: string; dsl: string; load: Loader },
+	portTypes: Map<string, string> | undefined,
 ) {
 	const src: Src = unit.src;
 	const target = resolve(dirname(o.abs), stmt.source.value);
 	const dsl = samePath(target, resolve(o.dsl));
-	if (!dsl && !target.endsWith(".mjs"))
+	if (!dsl && samePath(target, resolve(dirname(o.dsl), "dsl.mjs")))
 		src.fail(
 			stmt.source,
-			`import the fsm DSL (${o.dsl}) or another fsm .mjs source; the source is never executed`,
+			"the FSM header is now dsl.ts; import from .autowire/dsl/fsm/dsl.ts",
+		);
+	if (!dsl && !target.endsWith(".mjs") && !target.endsWith(".ts"))
+		src.fail(
+			stmt.source,
+			`import the fsm DSL (${o.dsl}) or another fsm .mjs or .ts source; the source is never executed`,
 		);
 	const from = dsl ? undefined : await o.load(target, src, stmt.source);
 	for (const s of stmt.specifiers) {
@@ -293,24 +362,33 @@ async function importDecl(
 			return src.fail(s, "import by name: import { Fsm, ... } from ...");
 		const name = s.imported.name;
 		const local = s.local.name;
+		const typeOnly = stmt.importKind === "type" || s.importKind === "type";
 		if (!from) {
 			if (name === "Raise")
 				src.fail(
 					s,
 					"Raise is gone (2.10.0): branch around the guarded task instead, if (!bad) await Escape(c, task); (§3.7)",
 				);
-			if (!BUILTINS[name]) src.fail(s, `${name} is not an fsm builtin`);
-			unit.builtins.set(local, name);
+			if (!Object.hasOwn(BUILTINS, name))
+				src.fail(s, `${name} is not an fsm builtin`);
+			if (typeOnly && portTypes) {
+				if (!Object.hasOwn(PORT_KINDS, name))
+					src.fail(s, `${name} is not a port type; use a value import`);
+				portTypes.set(local, name);
+			} else unit.builtins.set(local, name);
 			continue;
 		}
 		const x = from.exports.get(name);
 		if (!x)
 			src.fail(
 				s,
-				`${stmt.source.value} exports no @FsmGroup, @FsmPort, Bundle, @SvEnum, @SvStruct or SvPackage named ${name}`,
+				`${stmt.source.value} exports no @FsmGroup, @FsmPort, Bundle, @SvEnum, @SvStruct, port interface or SvPackage named ${name}`,
 			);
-		if ("fns" in x) unit.packages.set(local, x);
+		if ("k" in x && x.k === "schema") unit.schemas.set(local, x);
 		else if ("kind" in x) unit.types.set(local, x);
+		else if (typeOnly)
+			src.fail(s, `${name} is not a port interface, @SvEnum or @SvStruct`);
+		else if ("fns" in x) unit.packages.set(local, x);
 		else if ("fields" in x) unit.ifaces.set(local, x);
 		else unit.groups.set(local, x);
 	}
@@ -351,7 +429,7 @@ function group(
 		const [d0, d1] = m.decorators ?? [];
 		if (d1) src.fail(d1, "one @Fsm decorator per method");
 		if (d0 && !m.async) src.fail(m, "an @Fsm method must be `async`");
-		const { params, ports } = methodPorts(unit, m);
+		const bindings = methodPorts(unit, m);
 		g.methods.push({
 			node: m,
 			name,
@@ -359,8 +437,7 @@ function group(
 			options: d0 ? fsmOptions(src, d0.expression, unit.builtins, name) : {},
 			sub: !d0,
 			sync: !m.async,
-			params,
-			ports,
+			...bindings,
 			group: g,
 		});
 	}
@@ -528,17 +605,66 @@ export function reservedName(name: string): boolean {
 	);
 }
 
-/** The destructured parameter: `{ go = Input(1), req = new ReqPort(8), ... }` (§2.2). */
+function checkPortName(src: Src, node: Node, name: string) {
+	checkSvId(src, node, name, "port");
+	if (reservedName(name))
+		src.fail(node, `port name ${name} is reserved by the generator`);
+}
+
+/** Standalone // lines above a port become group headers; trailing comments do not. */
+function portGroup(src: Src, node: Node) {
+	return (node.leadingComments ?? [])
+		.filter(
+			(c) =>
+				c.type === "CommentLine" &&
+				src.text
+					.slice(
+						src.text.lastIndexOf("\n", (c.start ?? 1) - 1) + 1,
+						c.start ?? 0,
+					)
+					.trim() === "",
+		)
+		.map((c) => c.value.trim());
+}
+
+/** A named TS port interface, or destructuring defaults (§2.2). */
 function methodPorts(
 	unit: Unit,
 	m: ClassMethod,
-): { params: Map<string, Port | Iface>; ports: Port[] } {
+): Pick<FsmMethod, "params" | "ports" | "typed"> {
 	const src: Src = unit.src;
+	if (m.typeParameters || m.optional || m.returnType)
+		src.fail(
+			m,
+			"fsm methods do not take type parameters, ? or a return annotation",
+		);
 	const params = new Map<string, Port | Iface>();
 	const ports: Port[] = [];
-	if (m.params.length === 0) return { params, ports };
+	function bind(name: string, value: Port | Iface) {
+		params.set(name, value);
+		if (value.k === "iface") {
+			for (const field of value.fields.values()) ports.push(field);
+		} else ports.push(value);
+	}
 	const pat = m.params[0];
-	if (m.params.length > 1 || pat?.type !== "ObjectPattern")
+	if (!pat) return { params, ports };
+	if (
+		pat.type === "AssignmentPattern" &&
+		(pat.left.type === "Identifier" || pat.left.type === "ObjectPattern") &&
+		pat.left.typeAnnotation
+	)
+		src.fail(pat, "a typed port parameter cannot have a default");
+	if (
+		(pat.type === "Identifier" || pat.type === "ObjectPattern") &&
+		pat.typeAnnotation
+	) {
+		if (m.params.length !== 1)
+			src.fail(m, "a port interface must be the only parameter");
+		const typed = typedParameter(unit, pat, pat.typeAnnotation);
+		for (const [name, make] of typed.schema.fields) bind(name, make());
+		return { params, ports, typed };
+	}
+	if (m.params.length > 1 || pat.type !== "ObjectPattern")
 		return src.fail(
 			m,
 			"ports are one destructured parameter: ({ go = Input(1), ... })",
@@ -548,20 +674,7 @@ function methodPorts(
 		const line = p.loc?.start.line ?? 0;
 		if (line === prevLine)
 			src.fail(p, "one port per line (group ports with // comment lines)");
-		// `// title` alone on its line(s) above a port: a group header in the SV port list.
-		const group = (p.leadingComments ?? [])
-			.filter(
-				(c) =>
-					c.type === "CommentLine" &&
-					(c.loc?.start.line ?? 0) > prevLine &&
-					src.text
-						.slice(
-							src.text.lastIndexOf("\n", (c.start ?? 1) - 1) + 1,
-							c.start ?? 0,
-						)
-						.trim() === "",
-			)
-			.map((c) => c.value.trim());
+		const group = portGroup(src, p);
 		prevLine = p.loc?.end.line ?? line;
 		if (
 			p.type !== "ObjectProperty" ||
@@ -574,10 +687,16 @@ function methodPorts(
 				"each port is `name = Input(N)` / `Output(N)` / `Dff(N)` / `PushPort(N)` / `PopPort(N)` / `Bundle({...})` / a Bundle const / `new Iface(...)`",
 			);
 		const name = p.value.left.name;
-		checkSvId(src, p, name, "port");
-		if (reservedName(name))
-			src.fail(p, `port name ${name} is reserved by the generator`);
+		checkPortName(src, p, name);
 		const init = p.value.right;
+		if (
+			(init.type === "CallExpression" || init.type === "NewExpression") &&
+			init.typeArguments
+		)
+			src.fail(
+				init.typeArguments,
+				"port defaults use value arguments, not type arguments",
+			);
 		const start = ports.length;
 		const kind =
 			init.type === "CallExpression" && init.callee.type === "Identifier"
@@ -586,13 +705,8 @@ function methodPorts(
 		if (init.type === "CallExpression" && kind && PORT_KINDS[kind]) {
 			const [a0, a1] = init.arguments;
 			const port = portDecl(src, kind, name, a0, a1, p, (n) => tyOf(unit, n));
-			params.set(name, port);
-			ports.push(port);
-		} else {
-			const x = instantiate(unit, name, init, p, kind);
-			params.set(name, x);
-			for (const field of x.fields.values()) ports.push(field);
-		}
+			bind(name, port);
+		} else bind(name, instantiate(unit, name, init, p, kind));
 		const first = ports[start];
 		if (first && group.length > 0) first.group = group;
 	}

@@ -1,4 +1,4 @@
-import { ALWAYS_0, Dff, Escape, Fsm, FsmGroup, Input, Output, Wait, Wire } from "../.autowire/dsl/fsm/dsl.mjs";
+import { ALWAYS_0, Dff, Escape, Fsm, FsmGroup, Input, Output, Wait, Wire } from "../.autowire/dsl/fsm/dsl.ts";
 
 @FsmGroup
 export class EscapeCtl {

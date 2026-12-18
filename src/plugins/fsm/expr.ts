@@ -298,7 +298,7 @@ function evalVal(
 					};
 				}
 				if (b?.k === "let" && b.src?.fields) return cx.useLet(b, f, node);
-				if (b?.k === "iface" || b?.k === "chan") {
+				if (b?.k === "iface" || b?.k === "chan" || b?.k === "ports") {
 					const field = cx.ref(node);
 					if (field) return bindingSig(cx, field, src.textOf(node), node);
 				} else if (node.object.type !== "Super") {
@@ -461,6 +461,11 @@ function bindingSig(cx: ExprCx, b: Binding, name: string, node: Node): Sig {
 			return src.fail(
 				node,
 				`${name} is a channel; move data with await ${name}.push(v) / ${name}.pop() (§6.2)`,
+			);
+		case "ports":
+			return src.fail(
+				node,
+				`${name} is a port object, not a signal; select a field or pass the object to a method`,
 			);
 		case "iface":
 			return src.fail(

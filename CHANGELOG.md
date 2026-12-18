@@ -4,6 +4,10 @@
 
 ## 未发布
 
+- **破坏性：FSM DSL 头文件统一为 `.autowire/dsl/fsm/dsl.ts`**。所有 FSM 源的内建名导入路径从 `dsl.mjs` 改为 `dsl.ts`，无需更改原 `.mjs` 源文件的扩展名。`plugin fsm run` 会刷新头文件并清理旧声明。
+
+- FSM 增加可选的 TypeScript 端口接口。`[fsm.<id>] ts = "fsm/typed_tx.ts"` 可以写 `async main(p: MainPorts)`，以 `p.go` 访问端口、`await this.sub(p)` 按名透传，SV 不增加 `p_` 前缀。保留 `.mjs` 参数默认值写法；两种源码都只解析、不执行。见 [示例](demo/state/fsm/typed_tx.ts)。
+
 - FSM 新增 `@SvStruct`：结构体可用作端口、寄存器、通道载荷和用户函数类型，生成原生 `typedef struct packed`。支持嵌套字段访问、整值传递、对象字面量和 `.with()` 部分更新。`wrap: true` 将每个结构体端口映射为同宽的一根 `logic` 向量。见 [示例](demo/state/fsm/packet_ctl.mjs)。
 
 - **破坏性：FSM 条件等待和具名组合逻辑改为显式声明**。从 DSL 导入 `Wait`、`Wire`。`await x.wait(1)` 改为 `await Wait(x)`，等低电平用 `await Wait(!x)`，多位信号显式比较 `await Wait(mode === 3)`；出错保护写 `await Escape(abort, Wait(ready))`。`const ready = a | b` 改为 `const ready = Wire(a | b)`，表示持续驱动，不保存跨拍数据。内联表达式、`Const`、`Dff`、`push` / `pop` 的用法不变。见 [FSM DSL](docs/state/async-fsm.md) §2.4、§3.1。

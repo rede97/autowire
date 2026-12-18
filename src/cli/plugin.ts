@@ -50,7 +50,9 @@ export function registerPlugin(program: Command): void {
 		.command("fsm")
 		.description("async/await state machine DSL → SystemVerilog")
 		.command("run")
-		.description("Compile every [fsm.<id>] mjs= source into plugins_dir/fsm")
+		.description(
+			"Compile every [fsm.<id>] mjs= or ts= source into SystemVerilog",
+		)
 		.option(
 			"--workspace <path>",
 			"workspace dir or autowire.toml path (default: search upward from CWD)",
@@ -64,7 +66,9 @@ export function registerPlugin(program: Command): void {
 				if (healed.freshDir)
 					console.log(`restored .autowire/dsl/ (${healed.files.length} files)`);
 				if (ws.fsmSources.length === 0) {
-					console.error("autowire.toml: no [fsm.<source_id>] mjs= for fsm");
+					console.error(
+						"autowire.toml: no [fsm.<source_id>] mjs= or ts= for fsm",
+					);
 					process.exit(1);
 				}
 				try {

@@ -57,7 +57,7 @@
 
 | 文档 | 内容 | 状态 |
 |---|---|---|
-| [state/async-fsm.md](./state/async-fsm.md) | 用 ECMAScript async/await 描述同步 RTL：每个 `@Fsm` 进程一个控制状态，子流程平铺，独立进程显式例化，端口与 channel 通信。多条件等待和并行握手的区别见 §6.3 | P0、P1、P2 已落地（`plugin fsm run`，`demo/state/`）；不支持通用 `Promise.all`；P3 未实现 |
+| [state/async-fsm.md](./state/async-fsm.md) | 用 `.mjs` 或 `.ts` 的 async/await 描述同步 RTL：端口默认值或 TypeScript 接口（§2.2.1），每个 `@Fsm` 进程一个控制状态，子流程平铺，独立进程显式例化。多条件等待和并行握手的区别见 §6.3 | P0、P1、P2 已落地（`plugin fsm run`，`demo/state/`）；不支持通用 `Promise.all`；P3 未实现 |
 
 ## 开发环境 · [`dev/`](./dev/)
 

@@ -3,7 +3,8 @@ fsm — async/await state machine DSL → SystemVerilog (docs/state/async-fsm.md
 Entry
   autowire plugin fsm run [--only <id>] [--force] [--workspace <path>]
   dev: bun index.ts plugin fsm run
-  Type A plugin: compiles every [fsm.<id>] mjs= source; does not call connect.
+  Type A plugin: compiles every [fsm.<id>] source; use exactly one of mjs="path.mjs"
+  or ts="path.ts" per source. Both can coexist in a workspace. Does not call connect.
   Writes are incremental (same bytes → skipped); --force rewrites.
   All sources compile before any RTL write, even with --only or --force.
   An unused input or combinational wire is an error. Compilation failure exits 1
@@ -17,10 +18,29 @@ Execution model (docs/state/async-fsm.md §1.1, §6.3)
   server, with ports and channels. A Caller call waits for its reply.
   Future and Promise.all are unsupported. No implicit parallel sub-FSMs.
 
-Source (.mjs, never executed; the compiler reads the AST)
+Typed ports (.ts; demo/state/fsm/typed_tx.ts)
+  import { Fsm, FsmGroup, Wait, type Input, type Output } from "<rel>/.autowire/dsl/fsm/dsl.ts";
+  interface Ports { go: Input<1>; done: Output<1>; }
+  @FsmGroup class Example {
+    @Fsm async main(p: Ports) {
+      while (true) { Idle: await Wait(p.go); p.done.pulse(); }
+    }
+  }
+  p is a compile-time handle: the module has go and done, not p_go and p_done.
+  Use const { go, done } = p or async main({ go, done }: Ports) for local names.
+  Declare ports once, export the interface, and import type { Ports } from "./ports.ts".
+  interface MainPorts extends Ports { saved: Dff<8>; } adds ports after the base.
+  Forward with L: await this.sub(p); the callee takes the named fields it declares.
+  Also Input<Packet>, Output<Packet>, Dff<8, { reset: 3 }>, PushPort<{ data: 8; last: 1 }>.
+  A file containing only port interfaces does not need an [fsm.<id>] entry.
+  The compiler reads port types directly, not general TypeScript inference. No tsc required.
+
+Source (.mjs or .ts, never executed; the compiler reads the AST)
   import { FsmGroup, Fsm, FsmPort, Bundle, Input, Output, Dff, Const, Wire, Wait, Select, PushPort, PopPort,
            Chan, Instance, Caller, Escape, SvEnum, SvStruct, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction }
-         from "<rel>/.autowire/dsl/fsm/dsl.mjs";
+         from "<rel>/.autowire/dsl/fsm/dsl.ts";
+  Both source formats use the single dsl.ts header. Replace old dsl.mjs imports.
+  Do not run an FSM source as a script: the header contains declarations only.
   import { Group, Iface, pkg, Enum } from "./other.mjs"   exported names of another fsm source
   @SvEnum({ pkg: "my_pkg", name?, prefix?, width? }) export class Op { static IDLE = 0; static GO = 1; }
                        an SV typedef enum in package my_pkg (emitted into this file's .sv);
@@ -74,7 +94,7 @@ Source (.mjs, never executed; the compiler reads the AST)
   undecorated async method   sub-FSM, inlined at each call: no module, no start / done
   undecorated plain method   actions / branches only, no states: call it as a statement
                        this.clr({ a, b }); no await, no label; not a value, Caller or Instance
-  Ports: one destructured parameter, defaults declare them:
+  Parameter-default form (also supported in .ts): one destructured parameter:
     x = Input(N)   y = Output(N) (y.pulse(v) on the move, 0 otherwise)
     r = Dff(N[, { reset, external, fields }])
     r = Dff(16, { fields: { armed: 0, ans_active: 8 } })   also Input(N, { fields })
@@ -90,7 +110,7 @@ Source (.mjs, never executed; the compiler reads the AST)
     sb = Bundle({ go: Input(1), rpl: Output(8) })   sb.go / sb.rpl → sb_go / sb_rpl
                        Reuse a top-level const Sideband = Bundle({...}); declare sb = Sideband
                        and forward this.sub({ sb }). See demo/state/fsm/reply_ctl.mjs.
-  Port layout: one port per line; a `// title` line above a group of ports is
+  Default form: one port per line; a `// title` line above a group of ports is
     copied into the SV port list (with a generated `// clock and reset`)
 
 States (await appears only here; anything else awaited is an error)
@@ -166,7 +186,7 @@ Escape (a guarded task)
                        states; esc_to_<T> when two or more Escapes land in T
 
 Output
-  plugins_dir/fsm/<file>.sv    generated, do not edit (SoT is the .mjs); <file> is the
+  plugins_dir/fsm/<file>.sv    generated, do not edit (SoT is .mjs or .ts); <file> is the
                                @FsmGroup({ file }) stem, default the class name; [plugins.fsm] dir =
                                "<workspace-relative dir>" writes there instead (e.g. the RTL tree);
                                [fsm.<id>] dir = "<dir>" moves that one source only

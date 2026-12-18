@@ -30,6 +30,7 @@ const DEMOS = [
 	"cmd_ctl",
 	"reply_ctl",
 	"packet_ctl",
+	"typed_tx.ts",
 ];
 const USER_PKGS = [join(demo, "rtl/dump_pkg.sv")];
 
@@ -137,7 +138,7 @@ describe("verilator", () => {
 				["w_wrap", await compileText(WRAP)],
 			];
 			for (const f of DEMOS) {
-				const sv = (await compileDemo(`fsm/${f}.mjs`)).sv;
+				const sv = (await compileDemo(`fsm/${f}`)).sv;
 				for (const m of sv.matchAll(/^module (\w+)/gm))
 					units.push([m[1] ?? "", sv]);
 			}
@@ -167,12 +168,13 @@ describe("verilator", () => {
 		["cmd_post", "cmd_ctl", "cmd_post", ""],
 		["reply_ctl", "reply_ctl", "reply_ctl", ""],
 		["packet_ctl_wrap", "packet_ctl", "packet_ctl", ""],
+		["typed_tx", "typed_tx.ts", "typed_tx", ""],
 	] as const)
 		verilatorTest(
 			`${top}: cycle behavior`,
 			async () => {
 				const sv = file
-					? (await compileDemo(`fsm/${file}.mjs`)).sv
+					? (await compileDemo(`fsm/${file}`)).sv
 					: await compileBody(ESC_ONE);
 				withDir("aw-fsm-sim-", (dir) => {
 					const dutFile = join(dir, "dut.sv");

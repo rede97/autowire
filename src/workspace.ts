@@ -5,7 +5,7 @@
 
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { parse } from "smol-toml";
 
 export interface WorkspaceConfig {
@@ -104,7 +104,7 @@ export interface WorkspaceConfig {
 	simUnits: ConnectUnit[];
 	/** Type-A wishbone SoT sources ([wishbone.<source_id>] ts=) */
 	wishboneSources: WishboneSource[];
-	/** Type-A fsm DSL sources ([fsm.<source_id>] mjs=), docs/state/async-fsm.md §11 */
+	/** Type-A fsm DSL sources ([fsm.<source_id>] mjs= or ts=), docs/state/async-fsm.md §11 */
 	fsmSources: FsmSource[];
 	/** Optional Excel workbook path ([plugins.wishbone] export); packed docs */
 	wishboneExcelExport: string | null;
@@ -672,11 +672,11 @@ function parseWishboneSources(
 	return out;
 }
 
-/** One [fsm.<source_id>] entry: an .mjs holding one @FsmGroup class. */
+/** One [fsm.<source_id>] entry. */
 export interface FsmSource {
 	id: string;
-	/** Absolute path to the .mjs */
-	mjs: string;
+	/** Absolute path to the .mjs or .ts DSL source. */
+	source: string;
 	/** split = true: one .sv per module (with its wrapper) instead of one per group. */
 	split: boolean;
 	/** dir = "<rel>": absolute output directory of this source; null uses [plugins.fsm] dir. */
@@ -691,16 +691,22 @@ function parseFsmSources(
 	for (const [id, raw] of Object.entries(table)) {
 		if (!isObj(raw))
 			throw new Error(`autowire.toml: [fsm.${id}] must be a table`);
-		if (typeof raw.mjs !== "string" || raw.mjs.length === 0)
+		if ((raw.mjs === undefined) === (raw.ts === undefined))
 			throw new Error(
-				`autowire.toml: [fsm.${id}] mjs= is required (path to the DSL .mjs)`,
+				`autowire.toml: [fsm.${id}] expected exactly one of mjs= or ts=`,
+			);
+		const key = raw.ts === undefined ? "mjs" : "ts";
+		const source = raw[key];
+		if (typeof source !== "string" || extname(source) !== `.${key}`)
+			throw new Error(
+				`autowire.toml: [fsm.${id}] ${key}= must be a non-empty path to a .${key} file`,
 			);
 		const extra = Object.keys(raw).filter(
-			(k) => k !== "mjs" && k !== "split" && k !== "dir",
+			(k) => k !== key && k !== "split" && k !== "dir",
 		);
 		if (extra.length > 0)
 			throw new Error(
-				`autowire.toml: [fsm.${id}] unknown key ${extra.join(", ")} (only mjs=, split=, dir=)`,
+				`autowire.toml: [fsm.${id}] unknown key ${extra.join(", ")} (only mjs=, ts=, split=, dir=)`,
 			);
 		if (raw.split !== undefined && typeof raw.split !== "boolean")
 			throw new Error(
@@ -719,7 +725,7 @@ function parseFsmSources(
 			);
 		out.push({
 			id,
-			mjs: rel(raw.mjs),
+			source: rel(source),
 			split: raw.split === true,
 			dir: typeof dir === "string" ? rel(dir) : null,
 		});

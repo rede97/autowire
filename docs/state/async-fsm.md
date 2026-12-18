@@ -4,7 +4,7 @@
 > 已支持的语法见 `help fsm`，可运行示例见 `demo/state/`，真实 IP 的组织方式与坑见 [`../skills/fsm-ip-integration.md`](../skills/fsm-ip-integration.md)。
 > 来源：初稿 `demo/state/demo.md` 与值模型试验 `demo/state/demo.ts`，已并入本文后删除；原文见 git 提交 `21cb9ca`。本文是这套设计的唯一来源。
 > 初稿没说清的地方标为「决定」（本文给出的取舍）或「开放」（§10，需作者拍板）。
-> 作者源码是 **ECMAScript**（`.mjs`），不是 TypeScript：一组状态机写成带 `@FsmGroup` 的 class，对外的状态机是带 `@Fsm` 的 async 方法，端口是方法的解构参数（§2.2）；状态名用原生标签语句（§3.5）。选型理由见 §8.2。
+> 作者源码可以是 `.mjs` 或 `.ts`，都只解析、不执行。`@FsmGroup` 组织模块，`@Fsm` 标记入口，原生标签命名状态（§3.5）。端口可用参数默认值（§2.2）或 TypeScript `interface`（§2.2.1）声明。两者使用同一个硬件类型检查器和 SV 后端。
 > **术语**：「信号」指每拍都有值的线（`Input`、`Output`、`Dff`、组合表达式）；「channel」只指带 vld / rdy 握手的消息通道（`PushPort`、`PopPort`、`Chan`，§6.2）。
 > **文档规范**：每段 DSL 示例紧跟它生成的 SystemVerilog，两者一一对照；SV 示例要能过 Verilator `--lint-only -Wall -Wno-DECLFILENAME`。除 §7.1 外，SV 示例省略文件头（§7.1）。示例、生成规则任何一方改动，都要同步更新另一方。已落地部分的示例（§2.3、§2.6、§2.8、§3.6、§3.6.1、§3.7、§3.7.1、§3.7.2、§4、§5.2、§5.3、§5.4、§6.1、§6.1.1、§6.5、§7.1）就是生成器的实际输出，`test/fsm.test.ts` 逐字比对，`demo/state/` 是它们的可运行副本。
 
@@ -174,10 +174,10 @@ assign is_wr     = cmd[31] & (cmd[27:24] == 4'h3);
 
 ### 2.2 状态机组、状态机与端口
 
-初稿用 TS `interface` 声明端口。ES 没有类型，而生成 SV 端口恰好需要方向和位宽，所以端口写成**方法的解构参数，默认值就是端口声明**：
+**参数默认值写法（`.mjs` 和 `.ts`）**：端口写成方法的解构参数，默认值就是端口声明。下面先说明这种写法。多个方法共用一组端口时，`.ts` 还可以把声明提取为接口（§2.2.1）。
 
 ```js
-import { FsmGroup, Fsm, Input, PushPort, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { FsmGroup, Fsm, Input, PushPort, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 
 @FsmGroup
 export class MsgCtl {
@@ -198,9 +198,9 @@ export class MsgCtl {
 - `@FsmGroup` 标记一组状态机，一个 class 生成一个 `.sv` 文件，文件名缺省是 class 名（`CounterCtl.sv`）。要沿用 RTL 树已有的命名，在装饰器里写文件名：`@FsmGroup({ file: "dphy_rdi_sm" })` 生成 `dphy_rdi_sm.sv`。文件名和 module 名（方法名）、package 名（`@SvEnum`）一样写在源码里，`autowire.toml` 的 `[fsm.<id>]` 只登记源文件，与 Wishbone 的 `Regfile("name", ...)` 决定输出名一致。`file` 只能由字母、数字和 `_` 组成；同一工作区里两个组的 `file` 相同（不区分大小写，Windows / macOS 文件系统不分大小写）时报错。class 上的 `/** … */` 是文件级业务注释（§7.1）。
 - `@Fsm` 标记对外的顶层状态机，方法名就是生成的 `module` 名。选项写在装饰器参数里：`@Fsm({ exportState: true })`（§6.5）。
 - 不带装饰器的 async 方法是组内子状态机，调用时平铺展开（§5）；不带装饰器、也不带 `async` 的方法是只有动作的同步方法，作为语句调用（§5）；`@Fsm` 方法只能用 `Instance(...)` 例化（§5.3）。
-- 参数必须是一个对象解构模式，每个属性都写默认值，默认值是端口声明。属性名就是 SV 端口名。默认值不是运行时语义：源码从不执行（§8.2），编译器只从 AST 读出方向和位宽。
+- 用参数默认值声明端口时，参数必须是一个对象解构模式，每个属性都写默认值。属性名就是 SV 端口名。默认值不是运行时语义：源码从不执行（§8.2），编译器只从 AST 读出方向和位宽。
 - **端口每行一个，用注释分组（决定）**：每个端口独占一行，两个端口写在同一行（或第一个端口和 `({` 同行）时编译期报错。端口之间独占一行的 `//` 注释是分组标题，生成器把它原样搬到 SV 端口表的同一位置；端口行尾的 `//` 注释不搬运。生成器自己加一组标题 `// clock and reset`（`clk` / `rst_n`）；作者的第一个端口没有标题时，生成器补一行 `// ports`，避免它落在生成的分组里。调用子状态机、例化实例时的端口连接也按每行一个书写（只是风格，不检查）。
-- 方法体里直接用参数名，不需要 `ports.` 前缀。import 路径是 `.autowire/dsl/fsm/dsl.mjs`（相对源文件写，§11）；检查器只认解析到这个文件的 import。本文片段通常省略 DSL 的 import；`Wait`、`Wire` 和 `Input` 等一样按需具名导入。
+- 方法体里直接用参数名，不需要 `ports.` 前缀。import 路径是 `.autowire/dsl/fsm/dsl.ts`（相对源文件写，§11）；检查器只认解析到这个文件的 import。本文片段通常省略 DSL 的 import；`Wait`、`Wire` 和 `Input` 等一样按需具名导入。
 - 位宽、方向错误由我们自己写的检查器在编译期报出（§8.3），不依赖 tsc 或任何类型检查。
 - 装饰器只能用在 class 和 class 方法上。ES 不允许装饰普通函数，`@Fsm async function f() {}` 是语法错误（Bun 实测：`Expected "class" but found "async"`），所以状态机必须写成 class 方法。
 - `PushPort(N)` 是 `<name>_vld` 出 / `<name>_rdy` 入 / `<name>_data[N]` 出 三根线的 channel 发送端，用 `await x.push(v)` 发送（§6.2）。`PopPort(N)` 是对称的接收端：`<name>_vld` 入 / `<name>_rdy` 出 / `<name>_data[N]` 入，用 `r = await x.pop()` 接收。
@@ -216,7 +216,7 @@ export class MsgCtl {
 
   `Output(N)` 只表示由动作驱动的组合输出（脉冲），不带寄存器；N 可以大于 1，用 `x.pulse(v)` 在 move 那一拍输出 `v`，其余拍为 0（§6.1.1）。
 
-`@FsmGroup` class 的其他写法都由检查器拒绝（§8.3）：`constructor`、字段、`static`、getter / setter、`extends`、`this` 的其他用法。源码虽不执行，但 Bun 会把装饰器转成 `__decorateElement` 等运行时调用（实测），误运行时会真的调用 `FsmGroup` / `Fsm`；`dsl.mjs` 因此导出同名的空实现，误运行不会崩溃，也不会产生任何输出。
+`@FsmGroup` class 的其他写法都由检查器拒绝（§8.3）：`constructor`、字段、`static`、getter / setter、`extends`、`this` 的其他用法。`dsl.ts` 只提供编译期声明，不是运行时库。不要直接执行 FSM 源文件，用 `plugin fsm run` 生成 RTL。
 
 生成的 SV 端口（`clk` / `rst_n` 由生成器加上，作者面不出现，与「节拍是背景」一致）：
 
@@ -237,6 +237,45 @@ module fsm_drive_signal (
   output logic [7:0] fifo_b_data
 );
 ```
+
+#### 2.2.1 TypeScript 端口接口
+
+在 `autowire.toml` 里用 `[fsm.typed_tx]` 下的 `ts = "fsm/typed_tx.ts"` 代替 `mjs=`。两种源可以在同一个工作区共存。示例：[声明共享端口](../../demo/state/fsm/tx_ports.ts) 和 [两层透传](../../demo/state/fsm/typed_tx.ts)。
+
+```ts
+import { Fsm, FsmGroup, Wait, type Input, type Output } from "../.autowire/dsl/fsm/dsl.ts";
+
+interface Ports {
+  go: Input<1>;
+  done: Output<1>;
+}
+
+@FsmGroup
+class Controller {
+  @Fsm
+  async main(p: Ports) {
+    while (true) {
+      Idle: await Wait(p.go);
+      p.done.pulse();
+    }
+  }
+}
+```
+
+SV 仍是普通端口：
+
+```systemverilog
+input  logic go,
+output logic done
+```
+
+`p` 只用于源码里的名字查找，不生成 `p_` 前缀、额外端口、寄存器或状态。它不是 `Bundle`（带前缀的多根线），也不是 `@SvStruct`（一根有类型的线）。
+
+- **声明**：`Input<1>`、`Output<8>`、`Dff<8, { reset: 3 }>`、`Dff<16, { external: true }>`、`PushPort<{ addr: 8; we: 1 }>`、`PopPort<Packet>`。位宽用整数字面量，枚举和结构体用类名，例如 `Input<Packet>`。方法体里的私有寄存器和组合线仍用 `const saved = Dff(8)`、`const ready = Wire(...)`。
+- **访问**：用 `p.go`、`p.saved.val`、`p.tx.push(...)`。需要局部短名时，写 `const { go, done: ack } = p`，这是同一端口的别名，不是复制或采样。也可以在形参处完整解构 `async main({ go, done }: Ports)`，未解构时不能省掉 `p.`。
+- **复用**：`export interface Ports` 可由另一个 `.ts` 文件 `import type { Ports } from "./ports.ts"`。`interface MainPorts extends Ports { extra: Input<1> }` 先继承原来的端口及顺序，再追加字段。不能重名、使用可选字段或把接口当作任意可执行的 TypeScript。
+- **透传**：`Run: await this.sub(p)` 按被调方法的声明选取同名字段，不按位置绑定。调用者可以有多余端口；缺少端口、方向或类型不匹配会报错。透传本身不算读取或驱动，顶层未用端口仍报错。显式改名写 `Run: await this.sub({ go: p.start, done: p.done })`。`Instance(this.child, p)` 仍是独立进程；`Caller` 可用命名绑定保留每次调用才传入的输入。
+- **工具边界**：编译器使用 Babel 直接解析接口和方法参数，保留 `.ts` 行列号，不执行用户代码、不运行 `tsc`。编辑器通过 `.autowire/dsl/fsm/dsl.ts` 补全；使用 `tsc` 辅助检查时开启 `noEmit` 和 `allowImportingTsExtensions`。位宽、握手和时序约束由 `plugin fsm run` 检查，不依赖 TypeScript 对运算符的推断。
 
 ### 2.3 调用用户 SV 函数
 
@@ -633,7 +672,7 @@ fsm 源文件除了 import DSL 内建名字，还可以 import 别的 fsm 源文
 | `export class T` 带 `@SvStruct` | 使用声明文件的 `typedef struct packed`，包括嵌套字段（§2.10）；改名导入不改变类型 |
 | `export class G` 带 `@FsmGroup` | `await G.sub({...})` 平铺展开它的子状态机（§5），`Instance(G.fsm, {...})` 例化它的顶层状态机（§5.3） |
 
-- import 路径相对源文件，以 `.mjs` 结尾；循环 import 编译期报错。
+- import 路径相对源文件，带 `.mjs` 或 `.ts` 扩展名；循环 import 编译期报错。`.ts` 可以通过 `import type` 引入端口接口（§2.2.1），只声明端口接口的文件无需单独登记。
 - 被 `Instance` 例化的组、提供 `@SvEnum` / `@SvStruct` 类型的源文件，都必须登记为 `[fsm.<id>]`，它的 `.sv` 才会生成；只被 import 来平铺展开或取用户 package 的文件不需要登记。只放类型的文件也要有一个空的 `@FsmGroup`。
 - 导出的 `@FsmGroup` 可以没有 `@Fsm` 方法（只放子状态机的库），它里面没被调用的子状态机也不报错。
 
@@ -937,7 +976,7 @@ typedef struct packed {
 
 `Wait` 只接受**一个 1 位条件表达式**。高电平写 `Wait(go)`，低电平写 `Wait(!go)`；多位信号和枚举先做比较，如 `Wait(mode === 3)`、`Wait(op === Op.READ)`。不能把期望值作为第二个参数。`Wait` 必须由 `await` 等待，或作为 `Escape` 的任务写成 `L: await Escape(abort, Wait(ready));`（§3.7）。它不启动独立进程，也不返回数据。
 
-**旧源码迁移**：信号方法 `.wait` 和隐式组合线声明都已取消。把 `x.wait(1)`、`x.wait(0)`、`mode.wait(v)` 分别换成 `Wait(x)`、`Wait(!x)`、`Wait(mode === v)`；`(a | b).wait(1)` 改为 `Wait(a | b)`。把 `const c = a | b` 改为 `const c = Wire(a | b)`。导入示例：`import { Wait, Wire } from "../.autowire/dsl/fsm/dsl.mjs";`（路径相对源文件）。
+**旧源码迁移**：`.mjs` 和 `.ts` 统一导入 `import { Wait, Wire } from "../.autowire/dsl/fsm/dsl.ts";`（路径相对源文件）。把 `x.wait(1)`、`x.wait(0)`、`mode.wait(v)` 分别换成 `Wait(x)`、`Wait(!x)`、`Wait(mode === v)`；`(a | b).wait(1)` 改为 `Wait(a | b)`。把 `const c = a | b` 改为 `const c = Wire(a | b)`。
 
 ### 3.2 段与状态的对应（核心规则）
 
@@ -4457,13 +4496,13 @@ endmodule
 | 组合子 | `If(cond, () => …)`、`While(cond, () => …)` 代替原生 `if` / `while` | 可行，与 Wishbone DSL 同风格；但放弃了原生 async/await 的可读性，`await` 只剩装饰作用 |
 | 重放 | 把条件改成 `await c.read()` 这类可注入真假的调用，多次执行函数，按 `await` 调用点（调用栈 + 源码位置）识别状态 | 条件里多了一个不是状态的 `await`（§2.5）；路径数随分支指数增长；循环要靠「回到同一调用点」检测；段内 JS 变量跨次执行不一致，结果不可靠 |
 
-### 8.2 推荐：ES 源码 + `@babel/parser`，自写后端
+### 8.2 ES / TypeScript 源码 + `@babel/parser`，自写后端
 
-要保留原生写法，需要一个编译器，但**不需要写一个 tsc**。状态机用到的 class、装饰器、`async` / `await`、`if` / `while`、方法调用、标签、位运算和比较运算符都是 ECMAScript 语法。当前编译器从解构参数的默认值读取端口方向、位宽和硬件类型（§2.2）；不求值，也不依赖 TypeScript 类型推导。
+编译器从解构参数的默认值或 `.ts` 接口读取端口方向、位宽和硬件类型（§2.2），不求值，也不依赖 TypeScript 类型推导。两种声明都在解析阶段生成同一种端口模型，之后的检查、展开和发射共用。
 
 | 阶段 | 来源 | 说明 |
 |---|---|---|
-| 解析 | `@babel/parser`，打开 `decorators` 插件（新依赖，`package.json` 里写死版本，不带 `^`） | 解析的就是作者写的 `.mjs`，AST 位置即报错位置；注释挂在节点的 `leadingComments` 上（§7.1） |
+| 解析 | `@babel/parser`，打开 `decorators`，`.ts` 另启用 `typescript` | 直接解析源文件，AST 位置即报错位置；注释挂在节点的 `leadingComments` 上（§7.1） |
 | 检查器 | 自写 | 全部规则见 §8.3；不调用 tsc，不依赖任何类型检查 |
 | 方法 → 控制流图 | 自写 | 每个 `await` 是状态，段是边上的动作，循环是回边（§3.6）；这与 JS 引擎和转译器把 `async` 降级成状态机是同一种变换，目标从 JS 换成 SV |
 | 调用图、互斥与资源分析 | 自写 | §5、§5.1 |
@@ -4486,23 +4525,8 @@ endmodule
 
 **懒加载（决定）**：照 `exceljs` 的做法（`src/plugins/wishbone-regfile/emit-excel.ts` 的 `await import("exceljs")`）。`src/cli/plugin.ts` 注册 `plugin fsm run` 时不 import 插件代码，action 里才 `await import(...)` 插件，插件内部再 `await import("@babel/parser")`。其他命令不加载解析器。实测（Bun 单文件 bundle）：动态 import 的模块被包进 `__esm` 初始化函数，不跑 fsm 时不执行；其他命令启动 40–46 ms，静态 import 时 45–47 ms；单文件 `autowire.js` 的体积不变（523,612 B 对 507,643 B），解析器代码仍打包在里面。
 
-为什么不用 TS 源码（**决定**）：
+**为什么只解析类型语法**：先转译会删除 `interface`，使端口信息丢失、报错位置偏移；引入完整 TypeScript 编译器也无法重载硬件运算符。`a | b` 的 TypeScript 结果是 `number`，不携带硬件位宽。DSL 用自己的规则判定位宽、枚举或结构体身份及驱动关系。`ts=` 在 FSM 中只选择语法，不像 Wishbone 那样运行 TypeScript。
 
-| 方案 | 生产包带的解析器 | 报错行号 | 运算符写法 |
-|---|---|---|---|
-| TS 源码 + tsc compiler API | `typescript.js`，9.1 MB（实测 5.9.3） | 准 | tsc 报错，见下 |
-| TS 源码 → `Bun.Transpiler` 去类型 → ES 解析器 | 小型 ES 解析器 | 偏移：去掉 `interface` 后整行删除，后续行号上移（实测） | tsc 报错，见下 |
-| ES 源码 + `@babel/parser` | 508 KB | 准 | 由检查器定义 |
-
-tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查（tsc 5.9.3 实测）：信号是对象类型时，`a & !b` 报 TS2362 / TS2363，`v === 0xff` 报 TS2367；信号声明成 `number & { wait() }` 时，`Wait(a & ~b)` 报 TS2339，因为结果退化成 `number`。所以 DSL 源码不做 `@ts-check`，检查全部由 §8.3 的检查器负责；`dsl.d.ts` 只给编辑器补全用。
-
-代价与风险：
-
-- 生产包 `out/autowire.js` 多一个解析器依赖（`@babel/parser`，508 KB 未压缩）；懒加载只推迟执行，不减体积。
-- 编辑器对 DSL 源码没有类型提示和报错；错误只在运行编译器时出现。
-- 子集边界要写清楚并给出带源码位置的错误，否则作者会写出「ES 合法、DSL 不收」的代码而不知原因。
-- 与 Wishbone「运行时构造」是两种机制，源码语言也不同（Wishbone SoT 是 `.ts`）。DSL 源码用 `.mjs` 区分。
-- 装饰器在 ES 里是较新的语法，部分编辑器和 linter 默认不识别；DSL 目录不进 biome（§3.5），影响限于编辑器高亮。
 
 ### 8.3 检查器
 
@@ -4511,10 +4535,10 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 | 检查 | 规则出处 |
 |---|---|
 | 一个文件最多一个 `@FsmGroup` class，另可有任意个 `@FsmPort` class 和 `SvPackage` 常量；`@FsmGroup` 只含 async 方法，拒绝 `constructor`、字段、`static`、getter / setter、`extends`；`this` 只用于 `this.方法名` | §2.2、§2.6 |
-| import 只来自 DSL 或另一个 fsm `.mjs`，导入名必须是对方 `export` 的组、接口或 package；无循环 import；被例化的组必须是已登记的 `[fsm.<id>]` | §2.7 |
+| import 只来自 DSL 或另一个 fsm `.mjs` / `.ts` 源；导入名必须由对方导出；无循环 import；被例化的组必须是已登记的 `[fsm.<id>]` | §2.7 |
 | 接口：构造函数只声明字段；`new C(...)` 实参个数与构造参数一致；同步方法不声明 `const` / `Dff`；作为值调用的方法体只有一句 `return` | §2.6 |
-| 方法参数是一个对象解构模式，每个属性的默认值是端口声明；内建名按 import 绑定识别 | §2.2、§8.2 |
-| 端口每行一个，第一个端口不和 `({` 同行 | §2.2 |
+| 方法参数是带端口默认值的对象解构，或 `.ts` 的单个接口参数；内建名按 import 绑定识别 | §2.2、§8.2 |
+| 参数默认值写法每行一个端口，第一个端口不和 `({` 同行 | §2.2 |
 | 端口方向：`Input` 不能被动作驱动，`Output` 不能被读 | §2 |
 | 运算符白名单（拼接、移位、变量下标报错）；位宽一致；字面量位宽和取值范围；`bits` 的下标为字面量且在范围内 | §2.1 |
 | 标签：按所挂语句分为状态名 / 循环名 / 块名，挂在其他语句上报错；一条语句只能有一个标签；状态标签所在语句的形状；方法内唯一、合法 SV 标识符；三类名字不重名 | §3.5、§3.6 |
@@ -4580,8 +4604,8 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 | 命令 | `plugin fsm run`，与 `plugin wishbone run` 同为类型 A 插件；`--force` 全部重写，缺省增量写（[cli.md](../cli.md)） |
 | 编译失败 | 写入前先编译全部 `[fsm.<id>]`，包括 `--only` 未选中的源。未读输入、未使用的组合线等都是错误，退出码为 1，明确提示未写入 RTL。原有 `.sv` 可能已过期；修复后重新生成，再运行分析或仿真。`--force` 不绕过检查。 |
 | 输出 | `plugins_dir/fsm/<class 名>.sv`（一个 `@FsmGroup` 一个文件），没有共用的模板文件；按 [workspace/toml.md](../workspace/toml.md) 只写 `plugins_dir/<plugin-id>/`。这些文件是分析输入叶子，进分析 filelist |
-| DSL 入口 | `[fsm.<id>] mjs = "<相对工作区的 .mjs>"`，可选 `dir = "<相对工作区的目录>"`（只改这个源的输出目录，缺省 `[plugins.fsm] dir`）与 `split = true`：每个模块（连同它的 `<模块名>_pkg` 和 `_wrap`）写成 `<模块名>.sv`，文件头和组注释每个文件一份，组自己的 `@SvEnum` / `@SvStruct` package 仍写在 `<file>.sv`（没有时不生成）；缺省一个组一个文件。所有输出文件名在工作区内不区分大小写唯一；两个源定义同名 class 报错 |
-| import 路径 | 内建名从 `.autowire/dsl/fsm/dsl.mjs` 导入，与 wishbone 一样由 `src/cli/pack.ts` 打包、每次 `plugin fsm run` 重新物化（自愈缓存）；`dsl.mjs` 只含空实现，另带 `dsl.d.ts` 给编辑器补全 |
+| DSL 入口 | `[fsm.<id>]` 必选 `mjs = "path.mjs"` 或 `ts = "path.ts"` 之一，路径相对工作区。可选 `dir = "<相对工作区的目录>"`（只改这个源的输出目录，缺省 `[plugins.fsm] dir`）与 `split = true`：每个模块（连同它的 `<模块名>_pkg` 和 `_wrap`）写成 `<模块名>.sv`，文件头和组注释每个文件一份，组自己的 `@SvEnum` / `@SvStruct` package 仍写在 `<file>.sv`（没有时不生成）；缺省一个组一个文件。所有输出文件名在工作区内不区分大小写唯一；两个源定义同名 class 报错 |
+| import 路径 | `.mjs` 和 `.ts` 都从 `.autowire/dsl/fsm/dsl.ts` 导入内建名和端口类型。`init` 写出这份头文件，`plugin fsm run` 每次刷新；不要手改 |
 | 解析器 | `@babel/parser` 写死版本，懒加载（§8.2） |
 | 生成物登记 | 输出目录加进 `AGENTS.md` 的「Generated and MUST NOT be hand-edited」清单 |
 | 文档与帮助 | `help/fsm.txt`，在 `help status` 登记；`demo/state/` 是能跑的示例（`counter_ctl.mjs` = §7.1，`loop_ctl.mjs` = §3.6 / §3.6.1，`escape_ctl.mjs` = §3.7 / §3.7.1 / §3.7.2，`cmd_ctl.mjs` = §2.8，`reg_ctl.mjs` = §6.5，`phy_ctl.mjs` = §6.5 选项，`dump_check.mjs` = §5.2，`dump_svc.mjs` = §5.3，`reg_mgr.mjs` = §5.4，`cfg_load.mjs` = §2.6），`test/fsm.test.ts` 检查它与本文的 SV 一致 |

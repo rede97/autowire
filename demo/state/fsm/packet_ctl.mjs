@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, Input, Output, PushPort, SvEnum, SvStruct, Wait, Wire } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, Input, Output, PushPort, SvEnum, SvStruct, Wait, Wire } from "../.autowire/dsl/fsm/dsl.ts";
 
 @SvEnum({ pkg: "packet_pkg", width: 2 })
 export class Op {

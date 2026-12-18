@@ -1,7 +1,7 @@
 // Shared helpers for the fsm compiler tests: doc blocks and demo sources.
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import {
 	compileFsm,
 	fsmDslPath,
@@ -19,26 +19,27 @@ export const docJs = blocks("js");
 export const docSv = blocks("systemverilog");
 
 export const IMPORT =
-	'import { FsmGroup, Fsm, FsmPort, Bundle, Input, Output, Dff, Const, Wire, Wait, Select, PushPort, PopPort, Chan, Instance, Caller, Escape, SvEnum, SvStruct, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction } from "./dsl.mjs";\n';
+	'import { FsmGroup, Fsm, FsmPort, Bundle, Input, Output, Dff, Const, Wire, Wait, Select, PushPort, PopPort, Chan, Instance, Caller, Escape, SvEnum, SvStruct, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction } from "./dsl.ts";\n';
 
 /** Compile a whole source (imports added); `more` are other in-memory files it may import.
  *  Returns the file without its 2-line header. */
 export async function compileText(
 	text: string,
 	more: Record<string, string> = {},
+	entry = "x.mjs",
 ): Promise<string> {
 	const dir = import.meta.dir;
 	const files = new Map(
-		Object.entries({ "x.mjs": text, ...more }).map(([f, t]) => [
+		Object.entries({ [entry]: text, ...more }).map(([f, t]) => [
 			join(dir, f).toLowerCase(),
 			IMPORT + t,
 		]),
 	);
-	const sources = new Sources(dir, join(dir, "dsl.mjs"), async (p) => {
+	const sources = new Sources(dir, join(dir, "dsl.ts"), async (p) => {
 		const t = files.get(p.toLowerCase());
 		return t ?? readFile(p, "utf8");
 	});
-	const g = await compileFsm(sources, join(dir, "x.mjs"));
+	const g = await compileFsm(sources, join(dir, entry));
 	return g.sv.split("\n").slice(2).join("\n");
 }
 
@@ -66,5 +67,6 @@ export function docModule(name: string): string[] {
 }
 
 export async function compileDemo(file: string) {
-	return compileFsm(new Sources(demo, fsmDslPath(demo)), join(demo, file));
+	const source = extname(file) ? file : `${file}.mjs`;
+	return compileFsm(new Sources(demo, fsmDslPath(demo)), join(demo, source));
 }

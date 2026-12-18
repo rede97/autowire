@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, Input, Output, PushPort, SvEnum, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, Input, Output, PushPort, SvEnum, Wait } from "../.autowire/dsl/fsm/dsl.ts";
 
 /** Commands of the cmd channel. */
 @SvEnum({ pkg: "cmd_pkg", name: "cmd_e", prefix: "CMD" })

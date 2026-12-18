@@ -1,4 +1,4 @@
-import { ALWAYS_1, Dff, Fsm, FsmGroup, Input, Output, SvFunction, SvPackage, Wait, Wire } from "../.autowire/dsl/fsm/dsl.mjs";
+import { ALWAYS_1, Dff, Fsm, FsmGroup, Input, Output, SvFunction, SvPackage, Wait, Wire } from "../.autowire/dsl/fsm/dsl.ts";
 
 export const dump_pkg = SvPackage("dump_pkg", {
   add32: SvFunction({ args: { a: 32, b: 32 }, ret: 32 }),

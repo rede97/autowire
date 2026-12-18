@@ -1,35 +1,37 @@
-// Editor completion for the autowire fsm DSL (docs/state/async-fsm.md).
-// Source files are .mjs and never type-checked: the compiler gives operators
-// on signals their meaning (§2.1), which TypeScript cannot express.
+// Compile-time header for the autowire FSM DSL (docs/state/async-fsm.md).
+// The compiler reads .mjs and .ts syntax without running or type-checking it.
+// Numeric signals support ordinary bitwise expressions in editors; the DSL
+// compiler checks widths, directions and hardware operator semantics (§2.1).
 
-export interface Signal {
+export type Signal<Bit extends string = string> = number & {
 	/** Bit select: bits(i) or bits(hi, lo) (§2.1). */
 	bits(hi: number, lo?: number): Signal;
-	bits(field: string): Signal;
+	bits(field: Bit): Signal;
 	/** Override named bits, preserving the rest of the vector. */
-	with(values: Record<string, 0 | 1>): Signal;
+	with(values: Partial<Record<Bit, 0 | 1>>): Signal<Bit>;
 	/** Clear the selected named bits. */
-	without(mask: Record<string, 1>): Signal;
-}
+	without(mask: Partial<Record<Bit, 1>>): Signal<Bit>;
+};
 
-export interface OutputPort {
+export interface OutputPort<V = Message> {
 	/** Output `v` (1 when omitted, 1-bit only) on the move that runs this segment; 0 otherwise (§6.1). */
-	pulse(v?: Message): void;
+	pulse(v?: V): void;
 }
 
-export interface DffReg<T = Signal> {
+export interface DffReg<T = Signal, V = Message> {
 	/** Write `v` on the move that runs this segment (§6.5). */
-	set(v: Message): void;
+	set(v: V): void;
 	readonly val: T;
 }
 
+type Scalar = number | boolean;
 /** A signal, a packed value, or the fields of a record channel. */
-export type Message = Signal | number | { [name: string]: Message };
+export type Message = Scalar | { [name: string]: Message };
 
 /** Sending end of a channel: vld / rdy / data or named fields (§6.2). */
-export interface PushEnd {
+export interface PushEnd<V = Message> {
 	/** State: hold vld and `v` until rdy; `push()` on a `{}` token channel. */
-	push(v?: Message): Promise<void>;
+	push(v?: V): Promise<void>;
 }
 
 /** Receiving end of a channel (§6.2). */
@@ -54,22 +56,53 @@ export interface CallerPort {
 export type Width = number | (abstract new (...args: never[]) => unknown);
 export type Shape = Width | Record<string, Width>;
 
-/** @SvEnum classes have only static members; struct fields are instance properties. */
-type Packed<F> = {
-	readonly [K in keyof F]: SignalOf<F[K]>;
-} & {
-	with(changes: Partial<Record<keyof F, Message>>): Packed<F>;
-} & Signal;
-type SignalOf<T> = T extends abstract new (
+// Value declarations and nested struct initializers use constructors; port
+// interfaces use the instance type. @SvEnum has only static members.
+type Layout<T> = T extends abstract new (
 	...args: never[]
 ) => infer F
-	? keyof F extends never
-		? Signal
-		: Packed<F>
-	: Signal;
-type Payload<T> = T extends Width
-	? SignalOf<T>
-	: { readonly [K in keyof T]: SignalOf<T[K]> };
+	? Layout<F>
+	: T extends number
+		? number
+		: keyof T extends never
+			? number
+			: T;
+type ReadFields<F> = { readonly [K in keyof F]: SignalOf<F[K]> };
+type WriteFields<F> = { [K in keyof F]: ValueOf<F[K]> };
+type Packed<F> = ReadFields<F> & {
+	with(changes: Partial<WriteFields<F>>): Packed<F>;
+} & Signal;
+type SignalOf<T, Options = unknown> =
+	Layout<T> extends number
+		? Signal<Options extends { fields: infer F } ? keyof F & string : string>
+		: Packed<Layout<T>>;
+type ValueOf<T> = Layout<T> extends number ? Scalar : WriteFields<Layout<T>>;
+
+type InputOptions = { fields: Record<string, number> };
+type DffOptions = Partial<InputOptions> & {
+	reset?: number;
+	external?: boolean;
+};
+type PortType = number | object;
+
+/** Named interface ports use the same names as the parameter-default functions. */
+export type Input<
+	T extends PortType,
+	Options extends InputOptions = InputOptions,
+> = SignalOf<T, Options>;
+export type Output<T extends PortType> = OutputPort<ValueOf<T>>;
+export type Dff<
+	T extends PortType,
+	Options extends DffOptions = DffOptions,
+> = DffReg<SignalOf<T, Options>, ValueOf<T>>;
+
+/** Inline records have separate channel wires; class instances are packed. */
+type Payload<T> =
+	T extends Record<string, unknown> ? ReadFields<T> : SignalOf<T>;
+export type PushPort<T extends PortType> = PushEnd<
+	T extends Record<string, unknown> ? WriteFields<T> : ValueOf<T>
+>;
+export type PopPort<T extends PortType> = PopEnd<Payload<T>>;
 
 export interface FsmOptions {
 	statePrefix?: string;
@@ -91,62 +124,56 @@ export interface FsmGroupOptions {
 	file?: string;
 }
 
-export declare function FsmGroup<T>(cls: T, ctx?: unknown): T;
 export declare function FsmGroup(
 	options: FsmGroupOptions,
 ): <T>(cls: T, ctx?: unknown) => T;
+export declare function FsmGroup<T>(cls: T, ctx?: unknown): T;
 export declare function FsmPort<T>(cls: T, ctx?: unknown): T;
-export declare function Fsm<T>(method: T, ctx?: unknown): T;
 export declare function Fsm(
 	options: FsmOptions,
 ): <T>(method: T, ctx?: unknown) => T;
+export declare function Fsm<T>(method: T, ctx?: unknown): T;
 /** Group flat ports as `<handle>_<field>`; reusable as a parameter default. */
 export declare function Bundle<
 	T extends Record<string, Signal | OutputPort | DffReg | PushEnd | PopEnd>,
 >(ports: T): T;
-export declare function Input<T extends Width>(
+export declare const Input: <
+	T extends Width,
+	Options extends InputOptions = InputOptions,
+>(
 	width: T,
-	options?: { fields: Record<string, number> },
-): SignalOf<T>;
-export declare function Output(width: Width): OutputPort;
+	options?: Options,
+) => Input<T, Options>;
+export declare const Output: <T extends Width>(width: T) => Output<T>;
 export declare function Const(width: number, value: number): Signal;
 /** A continuous combinational signal; inferred width and type, no storage (§2.4). */
-export declare function Wire<T extends Signal | number | boolean>(
+export declare function Wire<T extends Scalar>(
 	expr: T,
 ): T extends Signal ? T : Signal;
 /** Hold one state until the one-bit condition is true (§3.1). */
-export declare function Wait(
-	condition: Signal | number | boolean,
-): Promise<void>;
+export declare function Wait(condition: Scalar): Promise<void>;
 /** `Select(sel, { KEY: v, ... }, dflt)`: one `case (sel)`; keys are members of sel's
  *  enum, or integer literals for a plain selector. `Select(1, { cond: v, ... }, dflt)`
  *  (or `ALWAYS_1`) is a priority `if / else if / else` over 1-bit condition names (§2.1). */
 export declare function Select(
 	sel: Signal | 1,
-	arms: Record<string | number, Signal | number>,
-	dflt: Signal | number,
+	arms: Record<string | number, Scalar>,
+	dflt: Scalar,
 ): Signal;
-export declare function Dff<T extends Width>(
+export declare const Dff: <
+	T extends Width,
+	Options extends DffOptions = DffOptions,
+>(
 	width: T,
-	options?: {
-		reset?: number | Signal;
-		external?: boolean;
-		fields?: Record<string, number>;
-	},
-): DffReg<SignalOf<T>>;
-export declare function PushPort(shape: Shape): PushEnd;
-export declare function PopPort<T extends Shape>(shape: T): PopEnd<Payload<T>>;
+	options?: Options,
+) => Dff<T, Options>;
+export declare const PushPort: <T extends Shape>(shape: T) => PushPort<T>;
+export declare const PopPort: <T extends Shape>(shape: T) => PopPort<T>;
 export declare function Chan<T extends Shape>(shape: T): ChanPair<Payload<T>>;
 /** An independent process: `Instance(this.fsm, { port: signal | channel end, ... })` (§5.3). */
-export declare function Instance(
-	target: unknown,
-	ports: Record<string, unknown>,
-): void;
+export declare function Instance(target: unknown, ports: object): void;
 /** A sub-FSM as a shared server: bound ports are wired once, the rest are call arguments (§5.4). */
-export declare function Caller(
-	target: unknown,
-	bound?: Record<string, unknown>,
-): CallerPort;
+export declare function Caller(target: unknown, bound?: object): CallerPort;
 export declare const ALWAYS_0: Signal;
 export declare const ALWAYS_1: Signal;
 export declare function SvPackage<
@@ -163,7 +190,7 @@ export declare function SvFunction<T extends Width>(sig: {
  *  `action.border.<c>` and the gate wire `esc_<c>`; name a compound condition first:
  *  `const abort = Wire(a | b);` (§3.7). */
 export declare function Escape<T>(
-	cond: Signal,
+	cond: Signal | boolean,
 	task: Promise<T> | T,
 ): Promise<T>;
 /** `@SvEnum({ pkg: "my_pkg" }) class Op { static IDLE = 0; static GO = 1; }`: the
