@@ -2,15 +2,22 @@
 
 版本号和 GitHub Release 说明以本文件最上面一条 `## [x.y.z] - YYYY-MM-DD` 为准。`package.json` 的 `version` 必须和它相同。`hdxml` 是独立项目（[`rede97/hdxml`](https://github.com/rede97/hdxml)），用自己的版本，本文件只记录 `hdxml-version.txt` 钉的版本变化。
 
-## 未发布
+## [2.12.0] - 2026-12-18
 
-- **破坏性：FSM DSL 头文件统一为 `.autowire/dsl/fsm/dsl.ts`**。所有 FSM 源的内建名导入路径从 `dsl.mjs` 改为 `dsl.ts`，无需更改原 `.mjs` 源文件的扩展名。`plugin fsm run` 会刷新头文件并清理旧声明。
+### FSM 迁移（破坏性变更）
 
-- FSM 增加可选的 TypeScript 端口接口。`[fsm.<id>] ts = "fsm/typed_tx.ts"` 可以写 `async main(p: MainPorts)`，以 `p.go` 访问端口、`await this.sub(p)` 按名透传，SV 不增加 `p_` 前缀。保留 `.mjs` 参数默认值写法；两种源码都只解析、不执行。见 [示例](demo/state/fsm/typed_tx.ts)。
+- `.mjs` 和 `.ts` 统一从 `.autowire/dsl/fsm/dsl.ts` 导入。旧项目请把导入路径末尾的 `dsl.mjs` 改为 `dsl.ts`，并按需导入 `Wait` 和 `Wire`。原 `.mjs` 源文件不用改扩展名。
+- `await x.wait(1)` 改为 `await Wait(x)`，等低电平用 `await Wait(!x)`，多位值用 `await Wait(mode === 3)`。出错保护写 `await Escape(abort, Wait(ready))`。
+- 具名组合逻辑 `const ready = a | b` 改为 `const ready = Wire(a | b)`，表示持续驱动，不保存跨拍数据。内联表达式、`Const`、`Dff`、`push` 和 `pop` 的用法不变。
 
-- FSM 新增 `@SvStruct`：结构体可用作端口、寄存器、通道载荷和用户函数类型，生成原生 `typedef struct packed`。支持嵌套字段访问、整值传递、对象字面量和 `.with()` 部分更新。`wrap: true` 将每个结构体端口映射为同宽的一根 `logic` 向量。见 [示例](demo/state/fsm/packet_ctl.mjs)。
+### 新功能与修复
 
-- **破坏性：FSM 条件等待和具名组合逻辑改为显式声明**。从 DSL 导入 `Wait`、`Wire`。`await x.wait(1)` 改为 `await Wait(x)`，等低电平用 `await Wait(!x)`，多位信号显式比较 `await Wait(mode === 3)`；出错保护写 `await Escape(abort, Wait(ready))`。`const ready = a | b` 改为 `const ready = Wire(a | b)`，表示持续驱动，不保存跨拍数据。内联表达式、`Const`、`Dff`、`push` / `pop` 的用法不变。见 [FSM DSL](docs/state/async-fsm.md) §2.4、§3.1。
+- 可选的 TypeScript 端口接口：`[fsm.<id>]` 下用 `ts = "fsm/typed_tx.ts"`，以 `async main(p: MainPorts)` 声明端口，`p.go` 访问字段，`Run: await this.sub(p)` 按名透传。SV 不增加 `p_` 前缀。可与 `mjs=` 源共存，两种源都只解析、不执行。[示例](https://github.com/rede97/autowire/blob/v2.12.0/demo/state/fsm/typed_tx.ts)
+- `@SvStruct` 生成原生 `typedef struct packed`，支持嵌套字段、整值传递、对象字面量和 `.with()` 部分更新。端口、寄存器、通道载荷和 SV 函数可共用类型；`wrap: true` 把每个结构体端口映射为同宽的一根 `logic` 向量。[示例](https://github.com/rede97/autowire/blob/v2.12.0/demo/state/fsm/packet_ctl.mjs)
+- `Bundle` 复用端口组并保持扁平端口名；`fields` 给向量位命名，`@SvEnum({ onehot: true, ... })` 让 DSL 掩码与 SV 位号常量共用定义。[示例](https://github.com/rede97/autowire/blob/v2.12.0/demo/state/fsm/reply_ctl.mjs)（#9）
+- `plugin fsm run` 编译失败时明确提示未写入 RTL、旧文件可能过期。`--force` 和 `--only` 都不会绕过编译检查。（#8）
+
+[完整 FSM 规范和迁移示例](https://github.com/rede97/autowire/blob/v2.12.0/docs/state/async-fsm.md)
 
 ## [2.11.0] - 2026-12-11
 
