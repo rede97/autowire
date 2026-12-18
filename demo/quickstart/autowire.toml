@@ -1,0 +1,17 @@
+[workspace]
+name = "quickstart"
+
+[workspace.dump]
+plugins_dir = "gen/rtl"
+
+[fsm.completion]
+ts = "completion.ts"
+
+[plugins.wishbone]
+c = "gen/fw"
+uvm = "gen/ral"
+sv_reg = "gen/sv_reg"
+export = "gen/registers.xlsx"
+
+[wishbone.watchdog]
+ts = "watchdog.ts"

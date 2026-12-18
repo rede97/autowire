@@ -1,154 +1,129 @@
 # Autowire
 
-[![CI](https://github.com/rede97/autowire/workflows/release/badge.svg)](https://github.com/rede97/autowire/actions/workflows/release.yml)
 [![Release](https://img.shields.io/github/v/release/rede97/autowire)](https://github.com/rede97/autowire/releases/latest)
+[![Release checks](https://github.com/rede97/autowire/actions/workflows/release.yml/badge.svg)](https://github.com/rede97/autowire/actions/workflows/release.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
-Autowire is a chip-integration toolkit for humans and AI agents. One CLI covers four jobs:
+**Write a controller as a sequence of handshakes. Get synthesizable SystemVerilog you can review, simulate and integrate with your existing RTL.**
 
-| Job | Command | Source of truth | Output |
-|---|---|---|---|
-| RTL index | `analysis run` | filelists in `autowire.toml` | RtlIndex under `.autowire/hdxml/` (read-only) |
-| Connectivity | `connect run` | HTML + `<script>` | wrapper and testbench `.sv` |
-| Registers and buses | `plugin wishbone run` | TypeScript `Regfile(...)` / `Bus(...)` | regfile + bus SV, C headers, `uvm_reg`, Excel |
-| Simulation | `dtsim run` / `dtsim regr` | TypeScript `dt/config/dtsim.config.ts` | `dt/simout/` logs, statuses, regression results |
+[Try it](#generate-your-first-controller) · [Two small labs](demo/quickstart/README.md) · [SoC integration](#wire-up-existing-rtl) · [中文技术文章：反压时，谁记住了那个字节？](docs/blog/async-to-rtl.md)
 
-Connectivity is **HTML + script**. A browser (or happy-dom in the CLI) runs the script; the live DOM is the netlist. `connect run` reads the rendered `aw-render` and writes SystemVerilog. The page shows the same text and never writes the workspace.
+### The FIFO isn't ready. Can the input change?
 
-## Why
-
-**Fast.** RTL analysis is Rust + rayon and incremental: a warm re-index of the demo SoC takes about 0.1 s against 1.4 s cold. The connect engine is profiled ([docs/dev/core-perf.md](docs/dev/core-perf.md)). dtsim grades a 300 MB log in under 2 s by streaming it in a worker.
-
-**Built for AI agents.** The install is one file, `autowire.js`, plus the `hdxml` binary. `autowire init` writes an `AGENTS-AUTOWIRE.md` contract into the workspace, and `autowire help agent` is the entry point. The full docs and runnable demos ship inside the bundle (`autowire docs unpack <dir>`), so an agent can go from index to generated RTL to a graded regression with a handful of CLI commands.
-
-**One source per thing.** Generated files (`rtl/gen/`, `fw/gen/`, `dv/ral/`, `.autowire/`, `dt/simout/`) are never edited by hand. A wrong output is fixed in its SoT and the writer is re-run.
-
-## Install
-
-Download `autowire.js` and the `hdxml` archive for your platform from the [latest release](https://github.com/rede97/autowire/releases/latest). `autowire.js` runs on [Bun](https://bun.sh).
-
-```bash
-bun autowire.js --version
-bun autowire.js help              # command index
-bun autowire.js help agent        # working contract for agents
-bun autowire.js update            # latest release + an AI upgrade prompt (writes nothing)
-```
-
-`hdxml` is looked up in this order: `--hdxml`, `[analysis] hdxml_bin` in `autowire.toml`, `$HDXML_BIN`, then `PATH`. hdxml is its own project: [`rede97/hdxml`](https://github.com/rede97/hdxml).
-
-## Quick start: connectivity
-
-```bash
-bun autowire.js init mychip          # autowire.toml + AGENTS-AUTOWIRE.md + .autowire/{hdxml,dsl}
-# edit autowire.toml: point the filelists at your RTL
-bun autowire.js plugin wishbone run  # regfiles + buses from TypeScript (when you have them)
-bun autowire.js analysis run         # hdxml → RtlIndex
-bun autowire.js connect check        # author-face rules, no write
-bun autowire.js connect run          # render the connect HTML, write .sv (deps first)
-bun autowire.js connect web          # inspect the live page (read-only)
-```
-
-Analysis filelists carry hand RTL and `plugins_dir` leaves only. `connect run` outputs are simulation inputs and belong in a separate filelist.
-
-## Quick start: simulation (dtsim)
-
-A project (the RTL design dir) keeps its testbench in `dt/` and the config in `dt/config/`:
-
-```text
-<project>/
-  dt/
-    config/dtsim.config.ts   Workspace(...) with cases, groups, grader, tool, launcher, hooks
-    config/.dtsim/dsl/       DSL copy, rewritten on every run (generated)
-    simout/                  outputs (generated, git-ignored)
-```
+Your block sees `go` and an 8-bit word. The producer can change `data` on the next cycle, but the FIFO might stall for ten. This is the entire send step from [the TypeScript example](demo/state/fsm/typed_tx.ts):
 
 ```ts
-// dt/config/cases/smoke.ts: export only top-level cases
-import { Case } from "../.dtsim/dsl/index.ts";
-
-export const smoke = Case("smoke", { defines: ["SMOKE"], simArgs: ["+quick"] });
-smoke.SubCase("long", { simArgs: ["+long"] }); // id: smoke.long
+async send(p: TxPorts) {
+  const { data, held, tx } = p;
+  Load: await Wait(p.go);
+  held.set(data);
+  Send: await tx.push(held.val);
+}
 ```
 
-```ts
-// dt/config/dtsim.config.ts
-import { DefaultGrader, Group, VcsTool, Workspace } from "./.dtsim/dsl/index.ts";
-import { smoke } from "./cases/smoke.ts";
+`Wait` chooses **when** to capture. `Dff` supplies the storage. `push` holds valid until ready. The [caller](demo/state/fsm/typed_tx.ts) pulses `done` on acceptance and waits for `go` to drop before rearming.
 
-export default Workspace({
-	tools: [VcsTool({ ntbOpts: "uvm-1.2" })], // several: auto-fallback by each tool's probe
-	top: "tb_top", // the default; a case may set its own top
-	wave: process.env.WAVE === "1", // cases inherit; waveDepth / waveScope too
-	filelists: ["file.lst"], // dtsim passes it as -f; entries relative to <project>/
-	grader: DefaultGrader({ pass: ["TEST PASSED"] }),
-	groups: [Group("nightly", [smoke, "smoke.**"])],
-	cases: ["./cases/smoke.ts"],
-});
+Here is the corresponding part of the generated RTL:
+
+```systemverilog
+assign tx_vld  = state_val == RUN_WRITE_SEND;
+assign tx_data = held;
+
+always_ff @(posedge clk or negedge rst_n) begin : ff_held
+  if (!rst_n) begin
+    held <= 8'h00;
+  end else if (action.enter.RUN_WRITE_SEND) begin
+    held <= data;
+  end
+end
 ```
 
-```bash
-ln -s autowire.js dtsim               # or call `bun autowire.js dtsim <cmd>`
-./dtsim list                          # case trees
-./dtsim plan nightly                  # compile groups, defines, seeds; no run
-./dtsim run smoke                     # compile + simulate one case
-./dtsim regr nightly                  # shared compiles, parallel sims, Summary table
-WAVE=1 ./dtsim run smoke              # waveform dump (VCS fsdb, Verilator fst)
-./dtsim results --dir dt/simout/regression
+There is **one control state register** across `typed_tx`, `session` and `send`. Ordinary calls inline. Independent processes require explicit instances. The TypeScript is parsed, never executed; there is no JS runtime in the hardware.
+
+## Generate your first controller
+
+Start in an empty directory with [Bun](https://bun.com/docs/installation) on your path. Download the [single-file CLI](https://github.com/rede97/autowire/releases/latest/download/autowire.js), or run:
+
+```sh
+curl -fL https://github.com/rede97/autowire/releases/download/v2.12.0/autowire.js -o autowire.js
+bun autowire.js docs unpack aw-demo
+bun autowire.js plugin fsm run --workspace aw-demo/demo/state --only typed_tx
 ```
 
-Backends are values (`VcsTool`, `VerilatorTool`, `defineTool`), and so are launchers (`LocalLauncher`, `LsfLauncher`, `SlurmLauncher`, `defineLauncher`). A grader decides each seed's status from `sim.log`, never from the exit code. Hooks are TypeScript callbacks for `preCompile`, `postCompile`, `preSim`, `postSim` and `onResult`. Children see only the environment variables the config passes through. Full reference: [docs/dtsim/README.md](docs/dtsim/README.md) and `help dtsim`.
+Open **`aw-demo/demo/state/gen/plugins/fsm/TypedTx.sv`**. Find `RUN_WRITE_LOAD`, `RUN_WRITE_SEND` and `RELEASE`. Compare them with `aw-demo/demo/state/fsm/typed_tx.ts`. No checkout, `bun install`, browser, simulator or RTL analyzer is needed to generate this file. Use a fresh destination for `docs unpack`; existing files at matching paths are overwritten.
 
-## Pipeline
+**Try a change:** in the unpacked `fsm/tx_ports.ts`, change the three payload widths from `8` to `16`. Rerun the last command. The input, holding register and FIFO payload widen together; the handshake and three states stay the same.
 
-```text
-autowire.toml (filelists + macros)
-    →  plugin wishbone run  (TypeScript → regfile / bus SV)
-    →  analysis run         (hdxml → RtlIndex, read-only)
-    →  connect check / run  (HTML → aw-render → .sv, deps first)
-    →  dtsim run / regr     (dt/config → compile, simulate, grade)
+[Port declarations](demo/state/fsm/tx_ports.ts) · [Self-checking testbench](test/fixtures/fsm/typed_tx_tb.sv) · [FSM language reference](docs/state/async-fsm.md) · [Upgrade notes](CHANGELOG.md)
+
+## Pick one problem
+
+Use just the part that fits your flow. An existing RTL project doesn't have to adopt all five commands.
+
+| Problem | Start here | Result |
+|---|---|---|
+| `ack` and `fault` arrived together. Which one wins? | [Priority lab](demo/quickstart/README.md#1-ack-and-fault-arrive-together) · `plugin fsm run` | A controller with explicit priority and a self-checking SV testbench |
+| Firmware and UVM disagree about a register field | [Register lab](demo/quickstart/README.md#2-a-register-field-grows-from-8-to-12-bits) · `plugin wishbone run` | Wishbone slave RTL, C header, UVM RAL, SV constants and Excel from one definition |
+| Eight ports need the same rename | [SHA-256 wrapper](demo/soc/sot/connect/sha256wb.html) · `connect check` / `connect run` | Checked connections and a generated `.sv` wrapper |
+| Which module instantiates this IP? | [RTL analysis](docs/hdxml/cli.md) · `analysis run` / `analysis deps` | A searchable, read-only index of your RTL |
+| Which test failed, on which seed, and why? | [Runnable regression](demo/dtsim) · `dtsim regr` | Per-seed logs, graded results and rerun scripts |
+
+The [two small labs](demo/quickstart/README.md) are in this repository and work with the v2.12.0 CLI. The release already includes [the FSM examples](demo/state), a [PicoRV32 SoC](demo/soc), a [16-channel HBM-style fabric](demo/hbm) and a [simulation demo with fake tools](demo/dtsim).
+
+## Wire up existing RTL
+
+A SHA-256 core exposes `hash0` through `hash7`. Its register block calls them `i_hash0` through `i_hash7`. One rule in the [connection source](demo/soc/sot/connect/sha256wb.html) maps the whole family:
+
+```html
+<aw-rewrite match="^i_hash(\d)$" to="hash$1" packed="auto"></aw-rewrite>
 ```
 
-Components and write-back rules: [docs/architecture.md](docs/architecture.md). Workspace config: [docs/workspace/toml.md](docs/workspace/toml.md). Connect dialect: [docs/connect/html.md](docs/connect/html.md), rules summary [docs/connect/rules.md](docs/connect/rules.md). Wishbone: [docs/plugins/](docs/plugins/). Doc index: [docs/README.md](docs/README.md).
+The CLI runs the HTML and script with an embedded DOM implementation. `connect check` reports problems without writing. `connect run` writes SystemVerilog. `connect web` is optional, for inspection only.
 
-## Demos
+For this example, unpack the [hdxml binary for your platform](https://github.com/rede97/autowire/releases/tag/v2.12.0) and put it on `PATH` or set `HDXML_BIN`. From the directory used above:
 
-| Demo | Shows |
-|---|---|
-| [`demo/soc`](demo/soc) | picorv32 SoC, Wishbone fabric, connect HTML, dtsim smokes on Verilator (`dt/verilator/run.sh`) and VCS (`dt/vcs/run.sh`) |
-| [`demo/hbm`](demo/hbm) | 16-channel fabric, VCS + UVM-1.2 regression through dtsim (`dt/vcs/run.sh`) |
-| [`demo/dtsim`](demo/dtsim) | every dtsim feature on fake tools (`run.sh`): derived cases, groups, graders and waives, all hook stages, LSF launcher |
+```sh
+cd aw-demo/demo/soc
+bun ../../../autowire.js plugin wishbone run
+bun ../../../autowire.js analysis run
+bun ../../../autowire.js connect check sha256wb
+bun ../../../autowire.js connect run sha256wb
+```
 
-## Tools
+Inspect `rtl/gen/connect/sha256wb.sv`. Keep generated wrappers and testbenches in the simulation filelist, separate from analysis inputs. [SoC walkthrough](docs/skills/autowire-soc-integration.md) · [HTML reference](docs/connect/html.md) · [Configuration](docs/workspace/toml.md)
 
-| Tool | Role |
-|---|---|
-| `autowire` | Workspace CLI: analysis, connect, `plugin wishbone run`, `dtsim`. Ships as single-file `autowire.js` (run with Bun) |
-| `hdxml` | Read-only RTL analysis → RtlIndex (Rust; Linux x86_64 glibc 2.17 / CentOS 7+, macOS arm64/x64, Windows x64) |
-| Browser | Page rendering and debug only; `connect run` uses happy-dom. Any CDP browser can drive the page ([docs/skills/cdp-debug.md](docs/skills/cdp-debug.md)) |
+## Offline use and CentOS 7
 
-## Development
+For an isolated EDA server, copy a compatible **Bun executable** and **`autowire.js`** into a user-writable tools directory. The release script includes its dependencies, documentation and runnable examples. No root install or package registry access is required on the target. For RTL analysis, also copy **`hdxml`**. Simulation uses your existing simulator and licenses.
 
-Bun only (`bun`, `bun test`, `bunx`). The dev entry is `bun index.ts <cmd>`; production is `autowire.js`. Windows uses the MSYS2 UCRT64 toolchain ([docs/dev/windows-msys2.md](docs/dev/windows-msys2.md)).
+For CentOS 7 / RHEL 7 x86-64, [Bun documents](https://bun.com/docs/installation) support down to Linux 3.10 and glibc 2.17; its x64 build needs SSE4.2. The [Linux x64 hdxml build](docs/dev/release.md) targets glibc 2.17. Check the actual host before rolling out; release CI runs on Ubuntu, not CentOS 7.
 
-```bash
-bun install
-bun run fetch:hdxml      # pinned hdxml release into .cache/hdxml/
-bun run lint             # biome + tsc
+```sh
+uname -r
+getconf GNU_LIBC_VERSION
+./bun --version
+./bun autowire.js --version
+./bun autowire.js help fsm
+```
+
+## Reference and development
+
+- **CLI:** `bun autowire.js help topics` · [Command reference](docs/cli.md) · [Documentation index](docs/README.md)
+- **AI agents:** `bun autowire.js help agent` gives the workspace contract. `init` writes `AGENTS-AUTOWIRE.md`. The same CLI and sources work without an agent.
+- **Verification:** [Cycle tests](test/fsm-sim.test.ts) and [differential simulation against frozen RTL](test/fsm-equiv.test.ts) exercise the FSM compiler. These are simulation checks, not formal equivalence or timing sign-off.
+- **More workflows:** [Register layout](docs/plugins/wishbone-regfile.md) · [Bus fabric](docs/plugins/wishbone-bus.md) · [Simulation and regression](docs/dtsim/README.md)
+
+To develop Autowire itself, use a recursive checkout and Bun:
+
+```sh
+bun install --frozen-lockfile
+bun run fetch:hdxml
+bun run build:web
+bun run lint
 bun test
-bun run build:js         # out/autowire.js
+bun run build:js
 ```
 
-Behavior changes update `help/<topic>.txt` and the matching doc together. A pushed `v*` tag runs the release workflow; the version and notes come from the top entry of [CHANGELOG.md](CHANGELOG.md) ([docs/dev/release.md](docs/dev/release.md)). Agent rules for this repo: [AGENTS.md](AGENTS.md).
-
-## Non-goals
-
-- Connectivity as XML or one file per level as SoT (the RtlIndex is an index, not the connectivity SoT)
-- Connect-specific MCP tools (`outline`, `apply`, `rewrite`, …)
-- The browser writing the workspace directly
-- Two wiring semantics (web and CLI share one `aw.js` and one golden)
-- Wiring details inside `autowire.toml` (its `[connect]` section only lists HTML paths)
-- Copying a project prompt into every chip project (edit `help/agent.txt` instead)
-
-## License
+The development entry is `bun index.ts`. See [contributor guidance](AGENTS.md), [Windows setup](docs/dev/windows-msys2.md) and the [release process](docs/dev/release.md).
 
 [GPL-3.0](LICENSE)

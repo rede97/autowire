@@ -2,6 +2,11 @@
 
 统一放在本目录。Agent 接手以 `bun index.ts help agent` 为准；命令总览 `bun index.ts help`。**格式与实现约束**以本目录文档为准（改约定时同步改 help 摘要）。
 
+## 第一次使用
+
+- [用 async/await 写可综合的 SystemVerilog：反压时，谁记住了那个字节？](blog/async-to-rtl.md) 从一笔 `0xA5` 传输读懂采样、等待和握手，附可以故意改错的仿真实验。
+- [两个独立小实验](../demo/quickstart/README.md)：`ack` 与 `fault` 同拍时只报告一个结果；把看门狗超时字段从 8 位扩到 12 位，同时更新 RTL、C、UVM、SV 常量和 Excel。
+
 ## 总览
 
 | 文档 | 内容 | 状态 |
