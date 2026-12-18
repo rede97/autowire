@@ -4,8 +4,9 @@
 
 function signal() {
 	const c = {
-		wait: async () => {},
 		bits: () => signal(),
+		with: () => signal(),
+		without: () => signal(),
 		pulse() {},
 		set() {},
 		push: async () => {},
@@ -31,9 +32,15 @@ export function Fsm(target) {
 	return typeof target === "function" ? target : (m) => m;
 }
 
+export function Bundle(ports) {
+	return ports;
+}
+
 export const Input = signal;
 export const Output = signal;
 export const Const = signal;
+export const Wire = signal;
+export async function Wait() {}
 export const Select = signal;
 export const Dff = signal;
 export const PushPort = signal;

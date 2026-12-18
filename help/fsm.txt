@@ -5,9 +5,20 @@ Entry
   dev: bun index.ts plugin fsm run
   Type A plugin: compiles every [fsm.<id>] mjs= source; does not call connect.
   Writes are incremental (same bytes → skipped); --force rewrites.
+  All sources compile before any RTL write, even with --only or --force.
+  An unused input or combinational wire is an error. Compilation failure exits 1
+  and leaves previous .sv files untouched; do not simulate them as new outputs.
+
+Execution model (docs/state/async-fsm.md §1.1, §6.3)
+  @FsmGroup groups module definitions. Each @Fsm instance has ONE current control
+  state. A move can drive several outputs and Dffs. Ordinary async calls inline
+  into that same state machine; await does not spawn or schedule a JS task.
+  If B must keep advancing while A waits, use an explicit Instance or a Caller
+  server, with ports and channels. A Caller call waits for its reply.
+  Future and Promise.all are unsupported. No implicit parallel sub-FSMs.
 
 Source (.mjs, never executed; the compiler reads the AST)
-  import { FsmGroup, Fsm, FsmPort, Input, Output, Dff, Const, Select, PushPort, PopPort,
+  import { FsmGroup, Fsm, FsmPort, Bundle, Input, Output, Dff, Const, Wire, Wait, Select, PushPort, PopPort,
            Chan, Instance, Caller, Escape, SvEnum, ALWAYS_0, ALWAYS_1, SvPackage, SvFunction }
          from "<rel>/.autowire/dsl/fsm/dsl.mjs";
   import { Group, Iface, pkg, Enum } from "./other.mjs"   exported names of another fsm source
@@ -16,6 +27,11 @@ Source (.mjs, never executed; the compiler reads the AST)
                        Input(Op) / Output(Op) / Dff(Op) / PushPort({ op: Op, ... }) are typed,
                        Op.GO is my_pkg::OP_GO; enum values only compare (===, !==) and select (?:, Select);
                        the class /** */ comment is copied above the typedef, enums 1 blank line apart
+  @SvEnum({ pkg: "msg_pkg", prefix: "K", width: 8, onehot: true })
+  export class RplKind { static ACTIVE = 0; static RETRAIN = 6; }
+                       members are bit indices: SV msg_pkg::K_ACTIVE is 0, RplKind.ACTIVE
+                       is an 8-bit mask (1 << 0) in DSL expressions. ~ and | work on masks.
+                       No typedef or name option; Output(RplKind) is plain Output(8).
   One @FsmGroup class per file → plugins_dir/fsm/<Class>.sv; any @FsmPort classes
   @FsmGroup({ file: "dphy_rdi_sm" })   writes plugins_dir/fsm/dphy_rdi_sm.sv instead;
                        stems are unique per workspace, case-insensitive
@@ -49,24 +65,33 @@ Source (.mjs, never executed; the compiler reads the AST)
                        this.clr({ a, b }); no await, no label; not a value, Caller or Instance
   Ports: one destructured parameter, defaults declare them:
     x = Input(N)   y = Output(N) (y.pulse(v) on the move, 0 otherwise)
-    r = Dff(N[, { reset, external }])
+    r = Dff(N[, { reset, external, fields }])
+    r = Dff(16, { fields: { armed: 0, ans_active: 8 } })   also Input(N, { fields })
+                       r.val.bits("armed") reads bit 0; r.set(r.val.with({ ans_active: 1 }))
+                       changes just bit 8. with takes 0/1 literals; without({ armed: 1 })
+                       clears bit 0. These are expressions, not extra writes or states.
     s = PushPort(N) / q = PopPort(N)    <name>_vld / _rdy / _data
     PushPort({ addr: 8, we: 1 })        record message: <name>_addr / _we; {} is a bare token
                        data that varies by waiting state: comb_<name> case (state_val) sets
                        {vld, plain fields} = {1'b1, ...}; an enum field is assigned on its own
     p = new Iface(args)                 @FsmPort fields → <name>_<field>
+    sb = Bundle({ go: Input(1), rpl: Output(8) })   sb.go / sb.rpl → sb_go / sb_rpl
+                       Reuse a top-level const Sideband = Bundle({...}); declare sb = Sideband
+                       and forward this.sub({ sb }). See demo/state/fsm/reply_ctl.mjs.
   Port layout: one port per line; a `// title` line above a group of ports is
     copied into the SV port list (with a generated `// clock and reset`)
 
 States (await appears only here; anything else awaited is an error)
-  [L:] await x.wait(v)            one state, >= 1 cycle; labels → UPPER_SNAKE (SendMsg → SEND_MSG)
+  [L:] await Wait(condition)      one state, >= 1 cycle; labels → UPPER_SNAKE (SendMsg → SEND_MSG)
+                                  one 1-bit expression: Wait(go), Wait(!go), Wait(mode === 3),
+                                  Wait(op === Op.READ). Compare multi-bit signals explicitly.
   [L:] await s.push(v)            hold s_vld and v while waiting, leave on s_rdy
                                   record channels: s.push({ addr: a, we: 1 }); token: s.push()
   [L:] [r =] await q.pop()        hold q_rdy, leave on q_vld; r = q_data (record: r.addr ...)
   L: [r =] await reg.call({ args })   a Caller: states L_REQ (push args), L_RSP (pop result)
   L: [r =] await this.sub({ port: value, ... })   or Group.sub(...), iface.method(a, ...)
                                   inlined: the callee's states become L_<STATE>,
-                                  its body Dffs / consts <l>_<name>; return v → r
+                                  its body Dffs / wires <l>_<name>; return v → r
   let r; is assigned once by one of these; r is valid only in the segment that
   follows its producer: latch it with Dff.set(r)
 
@@ -84,14 +109,20 @@ Processes and channels (@Fsm only, before while (true))
 Logic
   Branch / loop conditions: a plain 1-bit signal expression, e.g. if (a & !b), sampled
          on the cycle that leaves the previous state, zero cycles
-  Combinational logic: const c = expr before while (true) → assign (reuse, waveform name);
-         an expression written in place → inlined into always_comb;
-         const x = c0 ? v0 : c1 ? v1 : d (2+ conditions) → always_comb comb_x, if / else if / else
-  Race: await (a | b).wait(1); then if (a) { ... } else { ... }  (if order = priority)
+  Named combinational logic: const c = Wire(a | b); → assign c = a | b;
+         const binds the name; the signal follows its inputs continuously, without a clock
+         or storage. Width and type are inferred. Use Dff to save a value across cycles.
+         Wire takes one expression, not a callback. Only use it in a const declaration.
+         Inline expressions (e.g. Wait(a | b)) and constants (const K = Const(8, 5))
+         need no Wire. Bare const c = a | b and the old x.wait(v) are compile errors.
+         const x = Wire(c0 ? v0 : c1 ? v1 : d) → always_comb comb_x, if / else if / else
+  Race: await Wait(a | b); then if (a) { ... } else { ... }  (if order = priority)
+        If both are high, a wins; b is not queued. await Wait(a & b) needs
+        both levels high in the same cycle. Latch separate pulses to remember them.
   Loops: while, do ... while, break [L], continue [L]; labeled blocks; no for
   Operators: & | ^ ~ ! && || === !== < > <= >= ?: x.bits(i) x.bits(hi, lo)
   Select(sel, { RETRAIN: a, L1: b }, d): keys are sel's enum members (integer literals for a
-    plain sel); const x = Select(...) → always_comb comb_x with case (sel), default d;
+    plain sel); const x = Wire(Select(...)) → always_comb comb_x with case (sel), default d;
     written in place → (sel == K0) ? v0 : ((sel == K1) ? v1 : d).
     Select(1, { cond_a: v0, cond_b: v1 }, d) (or ALWAYS_1): priority if / else if / else over
     1-bit condition names (X/Z falls through, never unique case (1'b1))
@@ -99,10 +130,10 @@ Logic
     and call pkg.f(x); the user package is compiled before the generated .sv
   @FsmPort class: constructor(n) { this.f = Output(n); ... }; sync methods hold actions,
     async methods are inlined like sub-FSMs, `m(a) { return expr; }` works in expressions
-  Trap state: await ALWAYS_0.wait(1)
+  Trap state: await Wait(ALWAYS_0); unconditional one-cycle delay: await Wait(ALWAYS_1)
 
 Escape (a guarded task)
-  [L:] [r =] await Escape(c, task)   task: x.wait(v), s.push(v), q.pop(), this.sub({ ... }) /
+  [L:] [r =] await Escape(c, task)   task: Wait(condition), s.push(v), q.pop(), this.sub({ ... }) /
                        iface.method(...) or another Escape(...), written without await;
                        while c holds, every state of the task (loops, branches, inlined
                        sub-FSM states, inner Escapes) leaves to the statement after the call,
@@ -110,7 +141,7 @@ Escape (a guarded task)
   if (c) { ... }       right after the call is the handler: c still holds in the escape cycle,
                        and is known false when the task ended by itself (no catch, no throw)
   c is one named 1-bit signal or its negation: Escape(fatal, ...), Escape(!en, ...);
-                       name a compound condition first, const abort = a | b; → assign abort = ...
+                       name a compound condition first, const abort = Wire(a | b); → assign abort = ...
   the name is the signal (not_<signal> when negated): action.border.<name>, gate wire esc_<name>
   a guarded sub-FSM call may go without a label: the callee's states keep their own names
   the guarded task always passes through a state (compile error otherwise); a Caller call
@@ -138,7 +169,6 @@ Output
                                a push row assigns field by field; a builder row breaks after its =
   a group that is instantiated from another file must itself be an [fsm.<id>] source
 
-Not yet (compile error names the feature): push / pop without await (Future),
-Promise.all, connecting an external Dff port of an instance.
+Not yet: connecting an external Dff port of an instance.
 Errors: <file>:<line>:<col>: <message>. Demo: demo/state (bun ../../index.ts plugin fsm run).
 Using it for a real IP (layout, shared package, _wrap + regfile, naming, tests): docs/skills/fsm-ip-integration.md.

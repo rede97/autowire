@@ -1,4 +1,4 @@
-import { Fsm, FsmGroup, Input, Output } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 @FsmGroup
 export class MsgCtl {
@@ -16,10 +16,10 @@ export class MsgCtl {
     wr_data = Output(8),
   }) {
     while (true) {
-      IDLE: await (go & !full).wait(1);
+      IDLE: await Wait(go & !full);
       wr_en.pulse();
       wr_data.pulse(0xa5);                     // fixed header message
-      Fwd:  await (rx_vld & !full).wait(1);
+      Fwd:  await Wait(rx_vld & !full);
       wr_en.pulse();
       wr_data.pulse(rx_err ? 0xee : rx_msg);   // forward, or an error code
     }

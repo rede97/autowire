@@ -22,7 +22,7 @@ class G {
     p = PopPort(4),
   }) {
     let r;
-    IDLE: await wait_cond.wait(1);
+    IDLE: await Wait(wait_cond);
     if (write_cond) {
       if (choose) {
         out.set(5);
@@ -35,7 +35,7 @@ class G {
     entered.pulse();
     if (loop) selected.pulse();
     Loop: while (true) {
-      RUN: await ready.wait(0);
+      RUN: await Wait(!ready);
       if (loop) {
         pulse.pulse();
         continue Loop;
@@ -68,7 +68,7 @@ class G {
     }));
     if (abort) {
       out.set(0);
-      ABORT_HOLD: await abort.wait(0);
+      ABORT_HOLD: await Wait(!abort);
     }
   }
   @Fsm({ exportState: true })
@@ -87,8 +87,8 @@ class G {
     q = PushPort(4),
     p = PopPort(4),
   }) {
-    const wait_cond = gates.gate(Const(1, 1), Const(1, 0), ready);
-    const write_cond = gates.gate(Const(1, 1), Const(1, 0), write);
+    const wait_cond = Wire(gates.gate(Const(1, 1), Const(1, 0), ready));
+    const write_cond = Wire(gates.gate(Const(1, 1), Const(1, 0), write));
     while (true) {
       await Escape(fatal, this.flow_or_abort({
         wait_cond, write_cond, ready, choose, loop, abort,
@@ -96,7 +96,7 @@ class G {
       }));
       if (fatal) {
         out.set(15);
-        FATAL_HOLD: await fatal.wait(0);
+        FATAL_HOLD: await Wait(!fatal);
       }
     }
   }
@@ -111,7 +111,7 @@ class G {
     independent = Dff(4),
   }) {
     while (true) {
-      START: await (go | retry).wait(1);
+      START: await Wait(go | retry);
       if (act_en) external.set(3);
       independent.set(unrelated ? 9 : 4);
       fired.pulse();
@@ -123,9 +123,9 @@ class G {
     again = Input(1),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       Loop: while (true) {
-        RUN: await go.wait(0);
+        RUN: await Wait(!go);
         if (again) continue Loop;
         break;
       }

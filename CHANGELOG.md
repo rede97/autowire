@@ -2,6 +2,10 @@
 
 版本号和 GitHub Release 说明以本文件最上面一条 `## [x.y.z] - YYYY-MM-DD` 为准。`package.json` 的 `version` 必须和它相同。`hdxml` 是独立项目（[`rede97/hdxml`](https://github.com/rede97/hdxml)），用自己的版本，本文件只记录 `hdxml-version.txt` 钉的版本变化。
 
+## 未发布
+
+- **破坏性：FSM 条件等待和具名组合逻辑改为显式声明**。从 DSL 导入 `Wait`、`Wire`。`await x.wait(1)` 改为 `await Wait(x)`，等低电平用 `await Wait(!x)`，多位信号显式比较 `await Wait(mode === 3)`；出错保护写 `await Escape(abort, Wait(ready))`。`const ready = a | b` 改为 `const ready = Wire(a | b)`，表示持续驱动，不保存跨拍数据。内联表达式、`Const`、`Dff`、`push` / `pop` 的用法不变。见 [FSM DSL](docs/state/async-fsm.md) §2.4、§3.1。
+
 ## [2.11.0] - 2026-12-11
 
 - connect 新增导出端口**公共分组库**：`autowire.toml` 的 `[workspace] port_groups = ["…html", …]` 按分类列出库文件（每个文件只有 `<autowire>` 根、只含 `aw-port-group`），加载时按列表顺序合并成一个库，组名重复报错。模块用自己的 `aw-port-groups` 逐条引入：`<aw-port-group base="组名">` 原样引入，`base` 元素上的 `match` / `inst` / `aw-port-match` 追加在库选择器之后；`name=` 在本模块改名，`order="name"` 按名字排（否则沿用库组的设置）。库文件里不允许 `inst`（它指向某个模块的 `aw-inst`），由 `connect check` 报错；`base` 指向不存在的组、库组正则不合法同样报错。页面经 `GET /api/units` 读取同一份库。契约见 `docs/connect/html.md` §4.1.1、`docs/workspace/toml.md`。

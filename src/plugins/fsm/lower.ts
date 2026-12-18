@@ -63,7 +63,7 @@ function expand(
 	if (n.k === "end")
 		return src.fail(
 			last ?? method,
-			"this path reaches the end of the method; a top-level @Fsm runs forever (§3.4): end a one-shot flow in a trap state, await ALWAYS_0.wait(1)",
+			"this path reaches the end of the method; a top-level @Fsm runs forever (§3.4): end a one-shot flow in a trap state, await Wait(ALWAYS_0)",
 		);
 	const at = n.k === "act" ? n.act.node : n.node;
 	if (path.has(n))

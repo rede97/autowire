@@ -18,7 +18,6 @@ import {
 	intLit,
 	isMethodCall,
 	lit,
-	sized,
 	svText,
 } from "./expr.ts";
 import {
@@ -62,20 +61,20 @@ import { checkSvId, Src, upperSnake } from "./source.ts";
 
 type Call = Expression & { type: "CallExpression" };
 
-/** `Escape(...)` as a call expression. */
-function escapeCall(
-	e: Node | null | undefined,
-	builtins: Map<string, string>,
-): Call | undefined {
-	return e?.type === "CallExpression" &&
-		e.callee.type === "Identifier" &&
-		builtins.get(e.callee.name) === "Escape"
-		? e
-		: undefined;
+function oneArgument(src: Src, call: Call, form: string): Expression {
+	const [arg] = call.arguments;
+	if (
+		call.arguments.length !== 1 ||
+		!arg ||
+		arg.type === "SpreadElement" ||
+		arg.type === "ArgumentPlaceholder"
+	)
+		return src.fail(call, `${form} takes one expression`);
+	return arg;
 }
 
 const ESCAPE_FORM =
-	"await Escape(c, task) takes a 1-bit signal and one task: x.wait(v), x.push(v), x.pop(), a sub-FSM call or another Escape (§3.7)";
+	"await Escape(c, task) takes a 1-bit signal and one task: Wait(condition), x.push(v), x.pop(), a sub-FSM call or another Escape (§3.7)";
 const NO_TRY =
 	"try / catch is gone (2.10.0): write await Escape(c, task); every state of the task leaves to the next statement while c holds, and if (c) { ... } there is the handler (§3.7)";
 const NO_RAISE =
@@ -160,6 +159,7 @@ const LET_LATE =
 	"a let value is valid only in the segment its producer ends; latch it with Dff.set(r) (§2.4)";
 
 const KIND_TEXT: Record<string, string> = {
+	input: "Input",
 	output: "Output",
 	dff: "Dff",
 	push: "PushPort",
@@ -178,8 +178,41 @@ const msgText = (m: MsgShape) =>
 		? `${m.fields[0]?.width}-bit`
 		: `{ ${m.fields.map((f) => `${f.name}: ${f.width}`).join(", ")} }`;
 
-const sameMsg = (a: MsgShape, b: MsgShape) =>
-	msgText(a) === msgText(b) && a.k === b.k;
+function sameMsg(a: MsgShape, b: MsgShape): boolean {
+	if (a.k !== b.k || a.fields.length !== b.fields.length) return false;
+	return a.fields.every((f, i) => {
+		const g = b.fields[i];
+		return f.name === g?.name && f.width === g.width && f.enum === g.enum;
+	});
+}
+
+function fieldsMatch(
+	actual?: Map<string, number>,
+	expected?: Map<string, number>,
+): boolean {
+	if (actual === expected) return true;
+	if (!actual || !expected || actual.size !== expected.size) return false;
+	for (const [name, bit] of expected)
+		if (actual.get(name) !== bit) return false;
+	return true;
+}
+
+/** Bundle declarations are structural. Only a module boundary turns a Dff into an output. */
+function bundleFieldMatches(p: Port, b: Port, module: boolean): boolean {
+	if ("msg" in p || "msg" in b)
+		return "msg" in p && "msg" in b && p.k === b.k && sameMsg(p.msg, b.msg);
+	if (p.width !== b.width || p.enum !== b.enum) return false;
+	if (p.k === "input")
+		return b.k === "input" && fieldsMatch(b.fields, p.fields);
+	if (p.k === "output" || (module && p.place === "port"))
+		return b.k === "output";
+	return (
+		b.k === "dff" &&
+		p.place === b.place &&
+		p.reset === b.reset &&
+		fieldsMatch(b.fields, p.fields)
+	);
+}
 
 /** Width or message shape of a port, for "same kind of port" checks. */
 function shapeOf(x: Binding): string {
@@ -250,7 +283,8 @@ export class BodyCompiler {
 			},
 			lookup: (n) => this.scope.get(n),
 			ref: (n) => this.ref(n),
-			builtin: (n) => this.unit.builtins.get(n),
+			builtin: (n) =>
+				this.scope.get(n) ? undefined : this.unit.builtins.get(n),
 			pkg: (n) => this.unit.packages.get(n),
 			enumType: (n) => this.unit.enums.get(n),
 			priority: (sig, node) => {
@@ -295,7 +329,7 @@ export class BodyCompiler {
 					c.wire.node = node;
 					c.wire.key = at;
 				}
-				return { sv: c.ref, width: c.wire.width, named: true };
+				return { sv: c.ref, width: c.wire.width, named: "call" };
 			},
 			useLet: (b, field, node) => {
 				const src = b.src;
@@ -489,10 +523,21 @@ export class BodyCompiler {
 			return undefined;
 		const base = this.ref(e.object);
 		const f = e.property.name;
-		if (base?.k === "iface") return base.fields.get(f);
+		if (base?.k === "iface") {
+			const field = base.fields.get(f);
+			if (!field && base.cls.k === "bundle")
+				this.src.fail(e.property, `Bundle ${base.name} has no field ${f}`);
+			return field;
+		}
 		if (base?.k === "chan")
 			return f === "tx" ? base.tx : f === "rx" ? base.rx : undefined;
 		return undefined;
+	}
+
+	private builtinCall(e: Expression) {
+		return e.type === "CallExpression" && e.callee.type === "Identifier"
+			? this.ecx.builtin(e.callee.name)
+			: undefined;
 	}
 
 	/** `top`: the @Fsm head before while (true), where Chan is allowed. */
@@ -528,10 +573,7 @@ export class BodyCompiler {
 			const sv = this.svPrefix + name;
 			const init = x.init;
 			if (!init) return src.fail(x, "const needs a value");
-			const kind =
-				init.type === "CallExpression" && init.callee.type === "Identifier"
-					? this.unit.builtins.get(init.callee.name)
-					: undefined;
+			const kind = this.builtinCall(init);
 			if (
 				kind === "Input" ||
 				kind === "Output" ||
@@ -594,11 +636,24 @@ export class BodyCompiler {
 				this.scope.map.set(name, c);
 				continue;
 			}
+			const expr =
+				kind === "Wire" && init.type === "CallExpression"
+					? oneArgument(src, init, "Wire(expr)")
+					: init;
 			this.touched = [];
-			const sig = evalSig(this.ecx, init, { keepPrio: true });
-			if (this.touched.length > 0) src.fail(init, LET_LATE);
+			const sig = evalSig(this.ecx, expr, { keepPrio: true });
+			if (this.touched.length > 0) src.fail(expr, LET_LATE);
 			const start = x.start ?? 0;
-			if (sig.value !== undefined || sig.named) {
+			if (
+				kind !== "Wire" &&
+				!(sig.sv.k === "atom" && sig.sv.value !== undefined)
+			)
+				src.fail(
+					init,
+					`implicit combinational declaration; write const ${name} = Wire(${src.textOf(init)}); (§2.4)`,
+				);
+			// Constants need no net. Identical SV function calls already share a wire.
+			if (kind !== "Wire" || sig.named === "call") {
 				this.scope.map.set(name, { k: "sig", sig, start });
 				continue;
 			}
@@ -618,7 +673,13 @@ export class BodyCompiler {
 			this.wires.push(wire);
 			this.scope.map.set(name, {
 				k: "sig",
-				sig: { sv: atom(sv), width: sig.width, named: true, enum: sig.enum },
+				sig: {
+					sv: atom(sv),
+					width: sig.width,
+					named: true,
+					enum: sig.enum,
+					fields: sig.fields,
+				},
 				start,
 				wire,
 			});
@@ -656,21 +717,62 @@ export class BodyCompiler {
 		};
 		this.claim(inst.name, e);
 		const given = this.args(conns, target.name, [...target.params.keys()]);
-		for (const [name, p] of target.params) {
-			const v = given.get(name) as Expression;
-			if (p.k !== "iface") {
-				this.connect(inst, p, v);
-				continue;
-			}
-			const b = this.ref(v);
+		for (const [name, p] of target.params)
+			this.connectParam(inst, p, given.get(name) as Expression, "connect");
+		this.insts.push(inst);
+	}
+
+	/** Bind the handle, not a copy: every inlined call updates the original ports. */
+	private ifaceArg(
+		p: Iface,
+		v: Expression,
+		verb: "pass" | "connect" | "bind",
+	): Iface {
+		const src: Src = this.src;
+		const b = this.ref(v);
+		if (p.cls.k === "class") {
 			if (b?.k !== "iface" || b.cls !== p.cls || svArgs(b) !== svArgs(p))
+				return src.fail(
+					v,
+					`${p.name} is a ${p.cls.name}(${svArgs(p)}): ${verb} an interface of the same class and arguments`,
+				);
+			return b;
+		}
+		if (b?.k !== "iface" || b.cls.k !== "bundle")
+			return src.fail(v, `${p.name} is a Bundle: ${verb} a Bundle handle`);
+		if (b.cls === p.cls) return b;
+		for (const [key, want] of p.fields) {
+			const got = b.fields.get(key);
+			if (!got)
+				return src.fail(
+					v,
+					`Bundle ${b.name} is missing field ${key} of ${p.name}`,
+				);
+			if (!bundleFieldMatches(want, got, verb !== "pass"))
 				src.fail(
 					v,
-					`${name} is a ${p.cls.name}(${svArgs(p)}): connect an interface of the same class and arguments`,
+					`incompatible Bundle field ${p.name}.${key}: expected ${KIND_TEXT[want.k]} (${shapeOf(want)}); port types and options must match`,
 				);
-			for (const [f, q] of p.fields) this.connect(inst, q, v, b.fields.get(f));
 		}
-		this.insts.push(inst);
+		if (b.fields.size !== p.fields.size)
+			for (const key of b.fields.keys())
+				if (!p.fields.has(key))
+					src.fail(
+						v,
+						`Bundle ${b.name} has extra field ${key} not in ${p.name}`,
+					);
+		return b;
+	}
+
+	private connectParam(
+		inst: Inst,
+		p: Port | Iface,
+		v: Expression,
+		verb: "connect" | "bind",
+	) {
+		if (p.k !== "iface") return this.connect(inst, p, v);
+		const b = this.ifaceArg(p, v, verb);
+		for (const [f, q] of p.fields) this.connect(inst, q, v, b.fields.get(f));
 	}
 
 	/** `{ port: value, ... }` checked against the callee's port names. */
@@ -851,7 +953,7 @@ export class BodyCompiler {
 		if (task.type === "AwaitExpression")
 			return src.fail(
 				task,
-				"pass the task itself, without await: await Escape(c, x.wait(1)) (§3.7)",
+				"pass the task itself, without await: await Escape(c, Wait(x)) (§3.7)",
 			);
 		const [cond, needs] = this.cond(c);
 		if (needs.length > 0) src.fail(c, LET_LATE);
@@ -861,7 +963,7 @@ export class BodyCompiler {
 		if (!sig)
 			return src.fail(
 				c,
-				"an Escape condition is one named 1-bit signal or its negation; name a compound condition first: const abort = a | b; (§3.7)",
+				"an Escape condition is one named 1-bit signal or its negation; name a compound condition first: const abort = Wire(a | b); (§3.7)",
 			);
 		const name = sig.neg ? `not_${sig.name}` : sig.name;
 		if (!this.escNames.has(name)) {
@@ -897,11 +999,16 @@ export class BodyCompiler {
 	}
 
 	/** Condition plus the let values it reads (checked when the state's exits expand). */
-	private cond(test: Expression): [Sv | boolean, LetSource[]] {
+	private cond(test: Expression, wait = false): [Sv | boolean, LetSource[]] {
 		this.touched = [];
 		const sig = evalSig(this.ecx, test);
 		const needs = this.touched;
 		this.touched = [];
+		if (wait && sig.enum)
+			this.src.fail(
+				test,
+				`compare an enum with a member: await Wait(x === ${sig.enum.cls}.<MEMBER>) (§2.8)`,
+			);
 		if (sig.width !== 1)
 			this.src.fail(
 				test,
@@ -1049,8 +1156,13 @@ export class BodyCompiler {
 			const to = assign ? this.letTarget(e) : undefined;
 			return this.awaitArg(awaited.argument, e, stmt, k, label, to, false);
 		}
-		if (escapeCall(e, this.unit.builtins))
+		const kind = this.builtinCall(e);
+		if (kind === "Escape")
 			src.fail(e, `an Escape guards a task and is awaited: ${ESCAPE_FORM}`);
+		if (kind === "Wait")
+			src.fail(e, "Wait is a state: write await Wait(condition)");
+		if (kind === "Wire")
+			src.fail(e, "declare a wire with const name = Wire(expr)");
 		if (e.type === "CallExpression") {
 			const callee = this.callee(e);
 			if (callee) {
@@ -1115,11 +1227,7 @@ export class BodyCompiler {
 			if (verb === "push" || verb === "pop")
 				notYet(src, e, "a push / pop without await (a Future, §6.3)");
 		}
-		if (
-			e.type === "CallExpression" &&
-			e.callee.type === "Identifier" &&
-			this.unit.builtins.get(e.callee.name) === "Instance"
-		)
+		if (kind === "Instance")
 			src.fail(
 				e,
 				"Instance(...) belongs before while (true) of an @Fsm method (§5.3)",
@@ -1147,8 +1255,9 @@ export class BodyCompiler {
 		guarded: boolean,
 	): CNode {
 		const src: Src = this.src;
-		const esc = escapeCall(a, this.unit.builtins);
-		if (esc) return this.escape(esc, e, stmt, k, label, to);
+		const kind = this.builtinCall(a);
+		if (kind === "Escape" && a.type === "CallExpression")
+			return this.escape(a, e, stmt, k, label, to);
 		const callee = a.type === "CallExpression" ? this.callee(a) : undefined;
 		if (callee && a.type === "CallExpression") {
 			if (callee.k === "sub" && callee.m.sync)
@@ -1169,7 +1278,17 @@ export class BodyCompiler {
 				e,
 				"only a pop or a sub-FSM call gives a value: r = await x.pop()",
 			);
-		if (isMethodCall(a, "wait")) return this.wait(a, stmt, k, label);
+		if (kind === "Wait" && a.type === "CallExpression") {
+			const arg = oneArgument(src, a, "Wait(condition)");
+			const [cond, needs] = this.cond(arg, true);
+			if (needs.length) src.fail(arg, LET_LATE);
+			return { k: "wait", state: this.newState(label, stmt, cond, k) };
+		}
+		if (isMethodCall(a, "wait"))
+			src.fail(
+				a,
+				"x.wait(v) has been removed; use Wait(x), Wait(!x) or Wait(x === v) (§3.1)",
+			);
 		if (
 			isMethodCall(a) &&
 			a.callee.object.type === "Identifier" &&
@@ -1237,39 +1356,6 @@ export class BodyCompiler {
 		};
 		this.states.push(state);
 		return state;
-	}
-
-	private wait(
-		call: Expression & { type: "CallExpression" },
-		stmt: Node,
-		k: CNode,
-		label: (Node & { type: "LabeledStatement" }) | undefined,
-	): CNode {
-		const src: Src = this.src;
-		if (call.callee.type !== "MemberExpression")
-			return src.fail(call, "x.wait(v)");
-		this.touched = [];
-		const sig = evalSig(this.ecx, call.callee.object as Expression);
-		if (this.touched.length > 0) src.fail(call, LET_LATE);
-		if (sig.enum)
-			src.fail(
-				call,
-				`compare an enum with a member: await (x === ${sig.enum.cls}.<MEMBER>).wait(1) (§2.8)`,
-			);
-		const arg = call.arguments[0];
-		if (call.arguments.length !== 1 || !arg)
-			return src.fail(call, "wait(v) takes one value");
-		const v = intLit(src, arg, "wait value");
-		sized(src, arg, v, sig.width);
-		const cond: Sv | boolean =
-			sig.value !== undefined
-				? sig.value === v
-				: sig.width === 1
-					? v === 1n
-						? sig.sv
-						: { k: "un", op: "!", arg: sig.sv }
-					: { k: "bin", op: "==", l: sig.sv, r: lit(sig.width, v) };
-		return { k: "wait", state: this.newState(label, stmt, cond, k) };
 	}
 
 	/** `[S:] await x.push(v)` / `[S:] [r =] await x.pop()`: held in S until the handshake (§6.2). */
@@ -1473,7 +1559,7 @@ export class BodyCompiler {
 			pname: string,
 			v: Expression,
 			pnode: Node,
-			ty?: { width: number; enum?: EnumType },
+			ty?: { width: number; enum?: EnumType; fields?: Map<string, number> },
 		) => {
 			const width = ty?.width;
 			const lb = v.type === "Identifier" ? this.scope.get(v.name) : undefined;
@@ -1504,8 +1590,13 @@ export class BodyCompiler {
 				scope.map.set(pname, { k: "sig", sig, start: 0, use, lit: bare });
 			} else {
 				this.touched = [];
-				const sig = evalSig(this.ecx, v, ty ?? {});
+				let sig = evalSig(this.ecx, v, ty ?? {});
 				if (this.touched.length > 0) src.fail(v, LET_LATE);
+				if (ty?.fields) {
+					if (sig.fields && !fieldsMatch(sig.fields, ty.fields))
+						src.fail(v, `bit fields of ${pname} do not match ${name}`);
+					if (!sig.fields) sig = { ...sig, fields: ty.fields };
+				}
 				scope.map.set(pname, { k: "sig", sig, start: 0, use });
 			}
 			if (lb?.k === "sig" && lb.use) lb.use.used = true;
@@ -1544,16 +1635,11 @@ export class BodyCompiler {
 				value(pname, v, p.node, p);
 				continue;
 			}
-			const b = this.ref(v);
 			if (p.k === "iface") {
-				if (b?.k !== "iface" || b.cls !== p.cls || svArgs(b) !== svArgs(p))
-					src.fail(
-						v,
-						`${pname} is a ${p.cls.name}(${svArgs(p)}): pass an interface of the same class and arguments`,
-					);
-				scope.map.set(pname, b);
+				scope.map.set(pname, this.ifaceArg(p, v, "pass"));
 				continue;
 			}
+			const b = this.ref(v);
 			const end = b?.k === "chan" ? (p.k === "push" ? b.tx : b.rx) : b;
 			if (!end || end.k !== p.k || shapeOf(end) !== shapeOf(p))
 				return src.fail(
@@ -1564,7 +1650,11 @@ export class BodyCompiler {
 				src.fail(v, `${end.name} is connected to ${end.byInst.name}`);
 			scope.map.set(pname, end);
 			// A Dff parameter may be only read, which a caller read hides: not checked.
-			if (end.k === "dff") continue;
+			if (end.k === "dff") {
+				if (p.k === "dff" && p.fields && !fieldsMatch(end.fields, p.fields))
+					src.fail(v, `bit fields of ${pname} do not match ${name}`);
+				continue;
+			}
 			const before = end.sites.length;
 			checks.push(() => {
 				if (end.sites.length === before)
@@ -1663,17 +1753,7 @@ export class BodyCompiler {
 			const v = given.get(pname);
 			if (!v) continue;
 			bound.push(pname);
-			if (p.k !== "iface") {
-				this.connect(inst, p, v);
-				continue;
-			}
-			const b = this.ref(v);
-			if (b?.k !== "iface" || b.cls !== p.cls || svArgs(b) !== svArgs(p))
-				src.fail(
-					v,
-					`${pname} is a ${p.cls.name}(${svArgs(p)}): bind an interface of the same class and arguments`,
-				);
-			for (const [f, q] of p.fields) this.connect(inst, q, v, b.fields.get(f));
+			this.connectParam(inst, p, v, "bind");
 		}
 		const cb: CallerBinding = {
 			k: "caller",
@@ -1780,7 +1860,7 @@ export class BodyCompiler {
 			"  }) {",
 			"    while (true) {",
 			`      Run: await ${m.group.name}.${m.name}({ ${names.join(", ")} });`,
-			"      Stop: await ALWAYS_0.wait(1);",
+			"      Stop: await Wait(ALWAYS_0);",
 			"    }",
 			"  }",
 			"}",
@@ -1832,7 +1912,7 @@ export class BodyCompiler {
 				? [
 						"      Idle: m = await req.pop();",
 						...args.map((a) => `      arg_${a.name}.set(m.${a.name});`),
-						"      Load: await ALWAYS_1.wait(1);",
+						"      Load: await Wait(ALWAYS_1);",
 					]
 				: ["      Idle: await req.pop();"]),
 			`      Run: ${result > 0 ? "r = " : ""}await ${m.group.name}.${m.name}({ ${conn} });`,
@@ -1955,7 +2035,7 @@ export class BodyCompiler {
 		if (!r)
 			return src.fail(
 				s,
-				"a top-level @Fsm never returns (§3.4); end a one-shot flow in a trap state: await ALWAYS_0.wait(1)",
+				"a top-level @Fsm never returns (§3.4); end a one-shot flow in a trap state: await Wait(ALWAYS_0)",
 			);
 		const v = s.argument;
 		this.touched = [];

@@ -1,11 +1,12 @@
 # async/await 状态机 DSL 设计（草案）
 
-> 状态：**部分落地**。`plugin fsm run` 已编译：状态、分支、`while` / `do…while` / `break` / `continue`、`pulse`（含多位）、`Dff`、`const` / `let` 绑定、`?:`、`bits`、`SvPackage` 用户函数、`@SvEnum` 枚举类型、子状态机平铺展开与 `return` 结果、只有动作的同步方法、`push` / `pop`（含多字段消息）与 `Chan`、`Instance` 例化、`Caller`、`@FsmPort` 接口、跨文件 import、`Escape` 出错出口、`@Fsm({ statePrefix, stateEncoding, stateValues, stateType, pkg, exportState, exportAction, wrap })`、`@FsmGroup({ file })`、`[fsm.<id>] split`（`help fsm`，示例 `demo/state/`）。还没有实现：不带 `await` 的 push / pop（Future）、`Promise.all`，用到时编译期报「not implemented yet」。在真实 IP 里的组织方式与坑见 [`../skills/fsm-ip-integration.md`](../skills/fsm-ip-integration.md)。
+> **核心约束：每个 `@Fsm` 进程只有一个当前控制状态。** `async` / `await` 描述同步硬件的控制流，不启动后台任务。独立推进的流程要显式例化（§1.1）。当前不支持 Future 和 `Promise.all`；并行握手的设计边界见 §6.3。
+> 已支持的语法见 `help fsm`，可运行示例见 `demo/state/`，真实 IP 的组织方式与坑见 [`../skills/fsm-ip-integration.md`](../skills/fsm-ip-integration.md)。
 > 来源：初稿 `demo/state/demo.md` 与值模型试验 `demo/state/demo.ts`，已并入本文后删除；原文见 git 提交 `21cb9ca`。本文是这套设计的唯一来源。
 > 初稿没说清的地方标为「决定」（本文给出的取舍）或「开放」（§10，需作者拍板）。
 > 作者源码是 **ECMAScript**（`.mjs`），不是 TypeScript：一组状态机写成带 `@FsmGroup` 的 class，对外的状态机是带 `@Fsm` 的 async 方法，端口是方法的解构参数（§2.2）；状态名用原生标签语句（§3.5）。选型理由见 §8.2。
 > **术语**：「信号」指每拍都有值的线（`Input`、`Output`、`Dff`、组合表达式）；「channel」只指带 vld / rdy 握手的消息通道（`PushPort`、`PopPort`、`Chan`，§6.2）。
-> **文档规范**：每段 DSL 示例紧跟它生成的 SystemVerilog，两者一一对照；SV 示例要能过 Verilator `--lint-only -Wall -Wno-DECLFILENAME`。除 §7.1 外，SV 示例省略文件头（§7.1）。示例、生成规则任何一方改动，都要同步更新另一方。已落地部分的示例（§2.3、§2.6、§2.8、§3.6、§3.6.1、§3.7、§3.7.1、§3.7.2、§4、§5.2、§5.3、§5.4、§6.1、§6.1.1、§6.5、§7.1）就是生成器的实际输出，`test/fsm.test.ts` 逐字比对，`demo/state/` 是它们的可运行副本；未落地部分的示例（§3.2 用到 `Promise.all`）按同样的格式手写。
+> **文档规范**：每段 DSL 示例紧跟它生成的 SystemVerilog，两者一一对照；SV 示例要能过 Verilator `--lint-only -Wall -Wno-DECLFILENAME`。除 §7.1 外，SV 示例省略文件头（§7.1）。示例、生成规则任何一方改动，都要同步更新另一方。已落地部分的示例（§2.3、§2.6、§2.8、§3.6、§3.6.1、§3.7、§3.7.1、§3.7.2、§4、§5.2、§5.3、§5.4、§6.1、§6.1.1、§6.5、§7.1）就是生成器的实际输出，`test/fsm.test.ts` 逐字比对，`demo/state/` 是它们的可运行副本。
 
 ## 背景
 
@@ -20,7 +21,7 @@
 
 - 用 ECMAScript `async` 方法描述控制型状态机：流程、分支、循环、等待条件、握手。时钟节拍在作者面隐藏。
 - 生成可综合 SV：状态寄存器、次态逻辑、动作脉冲。
-- 语言结构直接给出子状态机的互斥关系（顺序调用的两个子状态机不会同时工作）：调用平铺展开进调用方的状态寄存器，互斥由一个状态寄存器保证；需要独立运行、分时复用的状态机显式例化，只通过 channel 通信（§5）。手写 RTL 表达不了这一点（见「背景」）。
+- 从源码就能判断哪些步骤互斥、哪些流程可以并行。普通调用顺序展开；独立进程通过端口和 channel 通信（§5）。编译器不从 `async` 调用隐式创建进程、调度器或任务队列。
 
 不做：
 
@@ -48,6 +49,10 @@
 
 ### 1.1 底层模型
 
+**一个进程，一条控制流（决定）**。`@FsmGroup` 是声明的容器，不是调度单位。一个 class 可以定义多个 `@Fsm` 模块；定义模块不等于启动实例。每个实例有自己的 `state_val`，每拍只处在一个控制状态，至多发生一次状态转移。可以有多个数据寄存器，同一条转移也可以同时写多个寄存器、驱动多个不同的输出。这不意味着有多个流程在推进。
+
+判断是否要拆进程：如果 A 停在 `Wait` 时 B 仍须独立经历自己的多个状态，就把 B 做成独立实例。若只是等待多个输入中的一个，再选择下一步，只需要一个等待状态和组合分支（§3.2）。普通 `await this.sub(...)` 即使嵌套多层，也只在调用点展开；等待时调用方没有另一条控制流在后台继续执行。
+
 DSL 只有三层概念，其余写法都能展开成它们（**决定**）：
 
 | 层 | 概念 | 硬件 |
@@ -68,7 +73,6 @@ DSL 只有三层概念，其余写法都能展开成它们（**决定**）：
 |---|---|
 | `@FsmPort` 接口 | 一组端口加若干平铺展开的方法（§2.6） |
 | `Caller(this.sub, {...})` | 一个生成的服务进程（在里面平铺展开 `sub`）、一个 `Instance`、两个 channel，调用点是两个 push / pop 状态（§5.4） |
-| `Promise.all` | 同一进程里的几个握手在一个 join 状态里并行进行（§6.3） |
 
 ### 1.2 一个进程的逻辑架构
 
@@ -106,18 +110,19 @@ output               = g(state_val, action, input, dff)          assign / always
 | `Input(N)` | 入 | 每拍可读出一个 N 位值 |
 | `Output(N)` | 出 | 由状态机的动作驱动 |
 | `Const(N, v)` | 入 | 每拍都读出 v。生成常量或一条 `assign` |
-| `ALWAYS_0` / `ALWAYS_1` | 入 | 内建 1 位常量，等同 `Const(1, 0)` / `Const(1, 1)`。陷阱状态写 `await ALWAYS_0.wait(1)`（§3.7） |
+| `const x = Wire(expr)` | 内部 | 持续由 `expr` 驱动的组合信号，类型和位宽由表达式决定，不存储历史值 |
+| `ALWAYS_0` / `ALWAYS_1` | 入 | 内建 1 位常量，等同 `Const(1, 0)` / `Const(1, 1)`。陷阱状态写 `await Wait(ALWAYS_0)`（§3.7） |
 
 规则：
 
-- 作者代码拿不到「当前值」去做 JS 计算。对信号只能做三件事：组合运算得到新信号（§2.1）、等待（`wait`，产生状态）、直接写进分支或循环条件（§2.5、§4）。
+- 作者代码拿不到「当前值」去做 JS 计算。对信号只能做三件事：组合运算得到新信号（§2.1）、等待（`Wait`，产生状态）、直接写进分支或循环条件（§2.5、§4）。
 - 每拍从每个信号读到一个值。`Const` / `ALWAYS_0` / `ALWAYS_1` 每拍读到同一个常数。
 - 多位常量写 `Const(N, v)`；参与 §2.1 的运算时也可以直接写数字字面量，位宽取另一侧。
 - 消息的交接用 channel，不用信号：`await x.push(v)` / `r = await x.pop()` 各是一个状态，握手成功那一拍离开（§6.2）。
 
 ### 2.1 组合运算
 
-运算只限逻辑、比较和位选，直接用 ES 运算符书写；结果是新的信号，生成一条 `assign`。
+逻辑、比较、位选和选择运算产生新的信号。表达式可以直接用在条件和动作里；要给它起名，写 `const x = Wire(expr)`（§2.4）。
 
 | 运算符 | 含义 | 输入位宽 | 输出位宽 |
 |---|---|---|---|
@@ -128,6 +133,8 @@ output               = g(state_val, action, input, dff)          assign / always
 | `<` `>` `<=` `>=` | 无符号比较 | 两侧同为 N | 1 |
 | `x.bits(i)` | 取第 i 位 | N | 1 |
 | `x.bits(hi, lo)` | 取 hi 到 lo 的位段 | N | hi − lo + 1 |
+| `x.bits("armed")` | 按字段名取一位（§2.9） | N | 1 |
+| `x.with({ armed: 1 })` / `x.without({ armed: 1 })` | 按名字写位 / 清位，保留其他位（§2.9） | N | N |
 | `c ? a : b` | 二选一；`c` 1 位，`a` / `b` 同宽 | 1 / N / N | N |
 | `Select(sel, { K: v, ... }, d)` | 按 `sel` 多选一，没有命中的键取 `d` | M / N … / N | N |
 | `Select(1, { c: v, ... }, d)` | 按书写顺序取第一个成立的 1 位条件 `c` 的值，都不成立取 `d` | 1 … / N … / N | N |
@@ -135,21 +142,21 @@ output               = g(state_val, action, input, dff)          assign / always
 - 数字字面量取另一侧信号的位宽，不必写 `Const(8, 0xff)`。值超出位宽、或两侧都是字面量时，编译期报错。
 - 其余运算符编译期报错：`==` / `!=`（统一写 `===` / `!==`）、`+ - * / %`、`<< >> >>>`、`**`。这些计算写成用户 SV 函数（§2.3）。
 - 位选的下标必须是整数字面量，满足 `N > hi ≥ lo ≥ 0`，否则编译期报错。不支持变量下标：那是一个多路选择器，写成用户函数。
-- 位选写成方法调用 `bits`，不用 `[]`：SV 的 `x[hi:lo]` 在 ES 里是语法错误，而 `x[hi, lo]` 是逗号表达式，ES 会把它读成 `x[lo]`，容易误读。`bits` 是检查器认识的内建方法，和 `wait` 一样只作用于信号。
-- 被选的对象必须是有名字的信号（端口、`Dff` 的 `val`、`const` 绑定的信号）或用户函数调用结果。生成器在需要时先把它落成一根线再选，因为 SV 不允许对表达式或函数调用结果直接位选。
+- 位选写成方法调用 `bits`，不用 `[]`：SV 的 `x[hi:lo]` 在 ES 里是语法错误，而 `x[hi, lo]` 是逗号表达式，ES 会把它读成 `x[lo]`，容易误读。`bits` 是检查器认识的信号方法。
+- 被选的对象必须是有名字的信号（端口、`Dff` 的 `val`、`Wire` 声明的组合线）或用户函数调用结果。生成器在需要时先把它落成一根线再选，因为 SV 不允许对表达式或函数调用结果直接位选。
 - **不支持拼接和移位（决定）**。ES 没有拼接运算符，数组字面量 `[a, b]` 不被解释为拼接，编译期报错；`<<` / `>>` / `>>>` 同样报错。这两类变换写成用户函数（§2.3）。
 - 比较只按无符号（**决定**）。DSL 不提供有符号类型，也不提供有符号比较；需要有符号判断时调用用户函数，这是 §2.3 的典型用法。
 - 位宽不一致编译期报错（**决定**）。
-- `?:` 原样生成 SV 的 `?:`；两臂都是数字字面量时取上下文的位宽（例如 `x.pulse(c ? 1 : 2)`），否则取另一臂的位宽。`const x = c0 ? v0 : c1 ? v1 : d` 这样 else 臂接着是 `?:`、至少两个条件的链，生成 `always_comb begin : comb_x`，每个条件一行 `if (c0) x = v0;` / `else if (c1) x = v1;`，最后 `else x = d;`，按书写顺序就是优先级；只有一个条件的 `?:` 和写在表达式里的 `?:` 仍是一行。
-- `Select(sel, { K0: v0, K1: v1, ... }, d)` 是按同一个选择信号的多路选择，代替一长串 `((sel === K0) & v0) | ((sel === K1) & v1) | ...` 或嵌套 `?:`。`sel` 是 `@SvEnum` 类型时，键写该枚举的成员名（`{ RETRAIN: a, L1: b }`）；`sel` 是普通信号时，键写整数字面量（`{ 1: a, 3: b }`），值必须放得进 `sel` 的位宽。键不能重复，至少一个。各值与 `d` 同宽，同为一种枚举或都不是；数字字面量取其他值的位宽，全是字面量时取上下文位宽。`const x = Select(...)` 生成 `always_comb begin : comb_x` 里的一个 `case (sel)`，每个键一行，`default:` 取 `d`；写在表达式里时生成等价的 `(sel == K0) ? v0 : ((sel == K1) ? v1 : d)`。`Select(1, { cond_a: v0, cond_b: v1 }, d)`（或 `Select(ALWAYS_1, ...)`）是按书写顺序的优先级选择：键是 1 位信号的名字（端口或 `const` 线；复合条件先用 `const` 起名），取第一个成立的条件对应的值，都不成立取 `d`，用来代替多层嵌套的 `?:`。`const x = Select(1, ...)` 生成 `always_comb begin : comb_x` 里的 `if / else if / else`，条件为 X / Z 时落到后面的分支；条件不保证互斥，所以不生成 `unique case (1'b1)`。写在表达式里时，生成器另起一根组合线 `state_sel_<序号>`（块名 `comb_state_sel_<序号>`）。
+- `?:` 原样生成 SV 的 `?:`；两臂都是数字字面量时取上下文的位宽（例如 `x.pulse(c ? 1 : 2)`），否则取另一臂的位宽。`const x = Wire(c0 ? v0 : c1 ? v1 : d)` 这样 else 臂接着是 `?:`、至少两个条件的链，生成 `always_comb begin : comb_x`，每个条件一行 `if (c0) x = v0;` / `else if (c1) x = v1;`，最后 `else x = d;`，按书写顺序就是优先级；只有一个条件的 `?:` 和写在表达式里的 `?:` 仍是一行。
+- `Select(sel, { K0: v0, K1: v1, ... }, d)` 是按同一个选择信号的多路选择，代替一长串 `((sel === K0) & v0) | ((sel === K1) & v1) | ...` 或嵌套 `?:`。`sel` 是 `@SvEnum` 类型时，键写该枚举的成员名（`{ RETRAIN: a, L1: b }`）；`sel` 是普通信号时，键写整数字面量（`{ 1: a, 3: b }`），值必须放得进 `sel` 的位宽。键不能重复，至少一个。各值与 `d` 同宽，同为一种枚举或都不是；数字字面量取其他值的位宽，全是字面量时取上下文位宽。`const x = Wire(Select(...))` 生成 `always_comb begin : comb_x` 里的一个 `case (sel)`，每个键一行，`default:` 取 `d`；写在表达式里时生成等价的 `(sel == K0) ? v0 : ((sel == K1) ? v1 : d)`。`Select(1, { cond_a: v0, cond_b: v1 }, d)`（或 `Select(ALWAYS_1, ...)`）是按书写顺序的优先级选择：键是 1 位信号的名字（端口或 `Wire` 线；复合条件先用 `Wire` 起名），取第一个成立的条件对应的值，都不成立取 `d`，用来代替多层嵌套的 `?:`。`const x = Wire(Select(1, ...))` 生成 `always_comb begin : comb_x` 里的 `if / else if / else`，条件为 X / Z 时落到后面的分支；条件不保证互斥，所以不生成 `unique case (1'b1)`。写在表达式里时，生成器另起一根组合线 `state_sel_<序号>`（块名 `comb_state_sel_<序号>`）。
 - 优先级沿用 ES 解析结果。ES 的 `===` 比 `&` 结合得紧，与 SV 中 `==` 和 `&` 的相对次序一致；生成 SV 时统一加满括号，不依赖两边优先级逐条相同。
 
 这些运算符在 ES 运行时对对象没有意义：Bun 实测 `{} & !{}` 得 `0`，`==` 比较引用；TC39 的运算符重载提案已于 2023-11 撤回。DSL 源码从不执行（§8.2），运算符的含义由编译器从 AST 赋予。初稿里 `msg_valid & !skip & (msg_val == const_val)` 的写法因此成立，只需把 `==` 改成 `===`：
 
 ```js
-const next_cond = msg_valid & !skip & (msg_val === 0xff);
-const is_wr = cmd.bits(31) & (cmd.bits(27, 24) === 0x3);
-WaitMsg: await next_cond.wait(1);
+const next_cond = Wire(msg_valid & !skip & (msg_val === 0xff));
+const is_wr = Wire(cmd.bits(31) & (cmd.bits(27, 24) === 0x3));
+WaitMsg: await Wait(next_cond);
 ```
 
 生成的 SV：
@@ -170,15 +177,15 @@ assign is_wr     = cmd[31] & (cmd[27:24] == 4'h3);
 初稿用 TS `interface` 声明端口。ES 没有类型，而生成 SV 端口恰好需要方向和位宽，所以端口写成**方法的解构参数，默认值就是端口声明**：
 
 ```js
-import { FsmGroup, Fsm, Input, PushPort } from "../.autowire/dsl/fsm/dsl.mjs";
+import { FsmGroup, Fsm, Input, PushPort, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 @FsmGroup
 export class MsgCtl {
   @Fsm
   async fsm_drive_signal({
     // conditions
-    cond_init = Input(1),
     cond_a = Input(1),
+    cond_b = Input(1),
     // FIFO send ports
     fifo_a = PushPort(8),
     fifo_b = PushPort(8),
@@ -193,11 +200,12 @@ export class MsgCtl {
 - 不带装饰器的 async 方法是组内子状态机，调用时平铺展开（§5）；不带装饰器、也不带 `async` 的方法是只有动作的同步方法，作为语句调用（§5）；`@Fsm` 方法只能用 `Instance(...)` 例化（§5.3）。
 - 参数必须是一个对象解构模式，每个属性都写默认值，默认值是端口声明。属性名就是 SV 端口名。默认值不是运行时语义：源码从不执行（§8.2），编译器只从 AST 读出方向和位宽。
 - **端口每行一个，用注释分组（决定）**：每个端口独占一行，两个端口写在同一行（或第一个端口和 `({` 同行）时编译期报错。端口之间独占一行的 `//` 注释是分组标题，生成器把它原样搬到 SV 端口表的同一位置；端口行尾的 `//` 注释不搬运。生成器自己加一组标题 `// clock and reset`（`clk` / `rst_n`）；作者的第一个端口没有标题时，生成器补一行 `// ports`，避免它落在生成的分组里。调用子状态机、例化实例时的端口连接也按每行一个书写（只是风格，不检查）。
-- 方法体里直接用参数名，不需要 `ports.` 前缀。import 路径是 `.autowire/dsl/fsm/dsl.mjs`（相对源文件写，§11）；检查器只认解析到这个文件的 import。
+- 方法体里直接用参数名，不需要 `ports.` 前缀。import 路径是 `.autowire/dsl/fsm/dsl.mjs`（相对源文件写，§11）；检查器只认解析到这个文件的 import。本文片段通常省略 DSL 的 import；`Wait`、`Wire` 和 `Input` 等一样按需具名导入。
 - 位宽、方向错误由我们自己写的检查器在编译期报出（§8.3），不依赖 tsc 或任何类型检查。
 - 装饰器只能用在 class 和 class 方法上。ES 不允许装饰普通函数，`@Fsm async function f() {}` 是语法错误（Bun 实测：`Expected "class" but found "async"`），所以状态机必须写成 class 方法。
 - `PushPort(N)` 是 `<name>_vld` 出 / `<name>_rdy` 入 / `<name>_data[N]` 出 三根线的 channel 发送端，用 `await x.push(v)` 发送（§6.2）。`PopPort(N)` 是对称的接收端：`<name>_vld` 入 / `<name>_rdy` 出 / `<name>_data[N]` 入，用 `r = await x.pop()` 接收。
 - 参数默认值也可以是 `new C(...)`，`C` 是 `@FsmPort` 接口：它的每个字段展开成端口 `<name>_<字段>`（§2.6）。
+- 只需要成组传参、不需要接口方法时，用 `Bundle({ ... })` 或顶层声明的 Bundle 名作默认值（§2.9）。同样展开成扁平端口。
 - `Dff(N)` 声明一个寄存器，接口是 `{ set: Output(1), next: Output(N), val: Input(N) }`（方向以状态机为准），DSL 里用 `.set(v)` 写、`.val` 读（§6.5）。寄存器放在哪由声明位置和选项决定：
 
   | 声明 | 寄存器 | 生成的端口 | 典型用途 |
@@ -218,8 +226,8 @@ module fsm_drive_signal (
   input  logic       clk,
   input  logic       rst_n,
   // conditions
-  input  logic       cond_init,
   input  logic       cond_a,
+  input  logic       cond_b,
   // FIFO send ports
   output logic       fifo_a_vld,
   input  logic       fifo_a_rdy,
@@ -252,12 +260,12 @@ export class CmpCtl {
     mag = Dff(8),
     alarm = Output(1),
   }) {
-    const below = num_pkg.lt_s8(err, limit);   // signed compare, done in SV
+    const below = Wire(num_pkg.lt_s8(err, limit));   // signed compare, done in SV
     while (true) {
-      IDLE: await (vld & below).wait(1);
+      IDLE: await Wait(vld & below);
       mag.set(num_pkg.abs8(err));
       alarm.pulse();
-      Hold: await (vld & !below).wait(1);
+      Hold: await Wait(vld & !below);
     }
   }
 }
@@ -371,48 +379,50 @@ endmodule
 | DSL | SV |
 |---|---|
 | `SvPackage("num_pkg", {...})` | 不生成任何东西；只声明用户 package 的名字和函数签名 |
-| `num_pkg.lt_s8(err, limit)` | `fn_lt_s8_0 = num_pkg::lt_s8(err, limit)`，结果是 1 位信号 |
+| `const below = Wire(num_pkg.lt_s8(err, limit))` | `fn_lt_s8_0 = num_pkg::lt_s8(err, limit)`，`below` 是这根 1 位线的别名 |
 | `mag.set(num_pkg.abs8(err))` | `u_mag.next = fn_abs8_0` |
 
 规则：
 
 - `SvPackage(...)` 必须是模块顶层的 `const`（在 class 之外），参数是字面量。`args` 按声明顺序对应 SV 形参，值是位宽；`ret` 是返回值位宽。
-- 调用结果是一个普通信号，位宽为 `ret`，可以参与 §2.1 的运算、`wait`、分支条件、`Dff.set` 和 `push` 的数据。实参只能是信号或数字字面量；字面量取对应形参的位宽。
+- 调用结果是一个普通信号，位宽为 `ret`，可以参与 §2.1 的运算、`Wait`、分支条件、`Dff.set` 和 `push` 的数据。实参只能是信号或数字字面量；字面量取对应形参的位宽。
 - 实参个数和位宽在编译期检查（§8.3）。签名与 package 源码是否一致，DSL 不检查：RtlIndex 只按名字记录 package（[hdxml/module-info.md](../hdxml/module-info.md) B-5），不含函数签名；不一致由 SV 编译器（Verilator 等）报错。见 §10。
 - 生成的 SV 一律用作用域调用 `pkg::fn(...)`，不写 `import pkg::*`，避免与状态 enum 成员重名。
-- 相同函数加相同实参只生成一根线（`fn_<函数名>_<序号>`），被条件和动作共用。
-- 组合信号的 `const` 定义（运算或函数调用）不是动作，可以写在第一个 `await` 之前；它在每一拍都有值（§2.4）。
+- 相同函数加相同实参只生成一根线（`fn_<函数名>_<序号>`），被条件和动作共用。即使写成 `const below = Wire(num_pkg.lt_s8(err, limit))`，`below` 也只在 DSL 里作别名，SV 直接用 `fn_lt_s8_0`，不再另接一根 `below`。
+- 组合线声明不是动作，可以写在第一个 `await` 之前（§2.4）。
 - 用户函数必须是 `function automatic`、纯组合、无副作用，作者负责。它的输入只能是信号，主状态不是信号，传不进去，所以 §6.5 的状态机识别条件不受影响。
 - **跨文件共用（决定）**：`export const dump_pkg = SvPackage(...)` 之后，别的 fsm 源文件用 `import { dump_pkg } from "./dump_check.mjs"` 直接使用，不必重复声明（§2.7）。
 - 用户 package 是分析与仿真 filelist 的输入，必须排在生成的 `.sv` 之前编译。
 
 ### 2.4 绑定：`const` 与 `let`
 
-`const` / `let` 沿用 JS 的含义（**决定**）：它们区分的是**绑定能不能重新赋值**，不区分值是不是常数。生成常量还是组合信号，由编译器看右边的表达式决定，作者不用另外声明。
+**`const` 固定的是名字与硬件对象的绑定，不是信号的值。** 右边的声明说明这是什么硬件：`Const` 是常量，`Wire` 是持续驱动的组合线，`Dff` 是跨拍保存数据的寄存器。`let` 只接收一次握手或调用的结果，不生成存储。
 
-| 写法 | 生成 | 依据 |
+| 写法 | 含义 | 规则 |
 |---|---|---|
-| `const K = Const(8, 0xa5)`、`const K = ALWAYS_1` | 常量（`localparam` 或直接内联） | 右边能在编译期求出常数 |
-| `const c = a & b`、`const f = pkg.fn(x)` | `logic c; assign c = …;` | 右边是组合表达式 |
-| `let r;` 后在带标签的调用或接收语句里赋值一次：`Scan: r = await this.sub({...});`、`Recv: d = await fifo.pop();` | 子状态机或接口方法 `return` 的值（§5、§2.6），或 `pop` 的数据（§6.2） | 唯一允许的 `let` 用法 |
-| `let x = …` 之后重新赋值，或在多个段里赋值 | 编译期报错，提示改用 `Dff` | 重新赋值意味着需要寄存器或按状态的选择器，assign 表达不了 |
+| `const K = Const(8, 0xa5)`、`const K = ALWAYS_1`、`const op = Cmd.READ` | 硬件常量 | `Const`、`ALWAYS_0` / `ALWAYS_1` 和枚举成员直接绑定 |
+| `const c = Wire(a & b)` | `logic c; assign c = …;` | 随输入变化，不等待时钟沿 |
+| `const saved = Dff(8)` | 私有寄存器 | 在发生 `saved.set(v)` 的时钟沿更新（§6.5） |
+| `let r;` 后写 `Scan: r = await this.sub({...});` 或 `Recv: r = await fifo.pop();` | 调用的返回值或接收的数据 | 先声明不初始化，只有一处带标签的赋值 |
+| `let x = …` 或再次给 `r` 赋值 | 编译期报错 | 需要跨拍保存时用 `Dff` |
 
-- `const` 绑定的组合信号可以在多个段里读，它每一拍都有值。
-- `let r` 拿到的值只在它的来源结束的那一段里有效：`pop` 是离开 pop 状态的那一段，子状态机是 `return` 所在的那一段（调用之后紧跟的代码与它同属一段）。要在后面的段里用，先 `Dff.set(r)`。在别的段、`const` 定义、`wait` 条件、`push` 的数据或调用的实参里读 `r`，编译期报错。
+- **具名组合逻辑必须写 `const x = Wire(expr)`**。`Wire` 只接收一个信号表达式，不接收箭头函数；它是声明，不是可以嵌进表达式的运算符。即使只是给信号起别名（`const data = Wire(bus)`）、读寄存器（`const cur = Wire(saved.val)`）、取位、调用 SV 函数、写 `?:` 或 `Select`，也要这样声明。位宽和枚举类型从表达式推导。`Dff`、`Chan`、`Caller`、`Bundle`、`SvPackage` 等声明仍直接写，不加 `Wire`。
+- `Wire` 在所有状态下都持续受驱动。跨段读到的是读时的组合值，不是声明时或上一次读到的值。
+- `let r` 只在来源结束的那一段里有效：例如离开 `pop` 状态、子状态机或接口方法 `return`、`Caller` 收到响应时。可以在这一段用 `if`、`pulse` 或 `set` 消费它；不能用它驱动 `Wire`、`Wait` 条件、`push` 数据或 `Caller` 的请求参数。要在后面的段里用，先 `saved.set(r)`，之后读 `saved.val`。
 
 ### 2.5 组合逻辑的两种写法
 
-`await` 只标记状态（§3.1）：`ch.wait(v)`、`x.push(v)`、`x.pop()`、子状态机或接口的 async 方法调用，以及以后的 `Promise.all`。分支条件、循环条件和动作的值都是当前这一拍的组合值，直接写信号表达式，不写 `await`（**决定**）。组合逻辑有两种写法，对应 SV 的 `assign` 与 `always_comb`：
+`await` 标出等待点或一段包含等待点的流程（§3.1），不表示将控制权交给 JS 运行时。分支条件、循环条件和动作的值都是当前这一拍的组合值，直接写信号表达式，不写 `await`（**决定**）。组合逻辑可以命名，也可以直接内联：
 
 | 写法 | 生成 | 适用 |
 |---|---|---|
-| `const c = a & !b;`，写在方法体顶部、`while (true)` 之前 | `logic c; assign c = …;` | 同一个条件在多处用（例如既 `wait` 又 `if`）、要在波形里看、有业务含义的名字 |
-| 表达式直接写进 `if (…)`、`while (…)`、`.wait(…)`、`pulse(v)`、`set(v)` 或调用实参 | 内联进 `always_comb` 的 case 分支或驱动表达式，不生成线 | 只用一次的条件 |
+| `const c = Wire(a & !b);`，写在方法体顶部、`while (true)` 之前 | `logic c; assign c = …;` | 要多处用、在波形里看或说明业务含义 |
+| 表达式直接写进 `if (…)`、`while (…)`、`Wait(…)`、`pulse(v)`、`set(v)` 或调用实参 | 通常内联进次态或驱动逻辑；用户函数、优先级选择可生成中间线（§2.3、§2.1） | 不需要命名的表达式，不加 `Wire` |
 
 - 分支在离开上一个状态的那一拍取样，只决定次态和这条边上的动作，不占拍。嵌套几层都是 `always_comb` 里嵌套的 `if`（§4）。
-- 多个事件竞争再分支：先等它们的或，再用 `if` 分辨，`if` 的顺序就是优先级。例如 `Wait: await (a_done | err).wait(1);` 之后写 `if (err) { … } else { … }`；两者都要用时，把 `a_done | err` 写成 `const`。
-- 不提供 `Promise.race`：`Promise.*` 只用于 `push` 返回的 Future（§6.3），电平之间的竞争用 `|` 加 `if` 已经写得清楚。
-- 组合值不能跨段保存：要在后面的段用，先 `Dff.set(v)`（§2.2）。
+- 多个事件竞争再分支：先等它们的或，再用 `if` 分辨，`if` 的顺序就是优先级。例如 `Wait: await Wait(a_done | err);` 之后写 `if (err) { … } else { … }`；若要复用等待条件，先声明 `const finish = Wire(a_done | err)`，再写 `Wait: await Wait(finish);`。
+- 不提供 `Promise.race`。`|` 加 `if` 选择本拍的分支，不会启动多个任务再取消落选者。需要分拍记住多个事件时，不能只把 `|` 换成 `&`（§6.3）。
+- 组合线不保存历史：要在后面的段用这一拍的值，先 `Dff.set(v)`（§2.2）。
 - 其他位置写 `await`（例如 `if (await c)`、单独一句 `await c;`），编译期报错。
 
 ### 2.6 接口：`@FsmPort`
@@ -441,7 +451,7 @@ export class RdPort {
   /** Read one word: one state waiting for ack; the data is the result. */
   async read(a) {
     this.issue(a);
-    Wait: await this.ack.wait(1);
+    Wait: await Wait(this.ack);
     return this.data;
   }
 }
@@ -463,7 +473,7 @@ export class CfgLoad {
     let a;
     let b;
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       Lo: a = await rd.read(0x10);
       lo.set(a);
       Hi: b = await rd.read(0x14);
@@ -612,11 +622,12 @@ endmodule
 
 ### 2.7 跨文件 import
 
-fsm 源文件除了 import DSL 内建名字，还可以 import 别的 fsm 源文件 `export` 出来的四类东西（**决定**）：
+fsm 源文件除了 import DSL 内建名字，还可以 import 别的 fsm 源文件 `export` 出来的以下声明（**决定**）：
 
 | export | import 之后 |
 |---|---|
 | `export const pkg = SvPackage(...)` | 当作本文件声明的用户 package 用（§2.3） |
+| `export const Sideband = Bundle({...})` | 在参数列表里写 `sbmsg = Sideband`（§2.9） |
 | `export class C` 带 `@FsmPort` | 当作本文件的接口用（§2.6） |
 | `export class E` 带 `@SvEnum` | 当作本文件的枚举类型用（§2.8）；SV package 仍在声明它的文件里生成 |
 | `export class G` 带 `@FsmGroup` | `await G.sub({...})` 平铺展开它的子状态机（§5），`Instance(G.fsm, {...})` 例化它的顶层状态机（§5.3） |
@@ -635,12 +646,13 @@ fsm 源文件除了 import DSL 内建名字，还可以 import 别的 fsm 源文
 | `name` | class 名转小写下划线再加 `_e`（`LtsmOp` → `ltsm_op_e`） | `typedef enum` 的类型名 |
 | `prefix` | class 名转大写下划线（`LtsmOp` → `LTSM_OP`） | SV 成员名 `<prefix>_<成员>`；写 `""` 不加前缀 |
 | `width` | 放得下最大值的最少位数 | 显式位宽，不能小于最少位数 |
+| `onehot` | `false` | `true` 时成员值是位号，生成位号常量而非枚举类型；位宽缺省为最大位号加一（§2.9） |
 
 用法：
 
 - 类型：`Input(E)`、`Output(E)`、`Dff(E)`、`PushPort(E)` / `PopPort(E)` / `Chan(E)`，以及消息字段 `{ op: E, addr: 8 }`，凡是写位宽的地方都可以写枚举 class。
 - 取值：`E.MEMBER`，生成 `pkg::<prefix>_MEMBER`，总是带 package 前缀，不同枚举、状态名之间不会撞名。
-- 运算：枚举值只能 `===` / `!==` 比较（两边同一个枚举）和 `?:` 选择（两臂同一个枚举）；位运算、`!`、`bits()`、`x.wait(v)` 都是编译期错误，写成 `await (x === E.M).wait(1)`。
+- 运算：枚举值只能与同一枚举的值做 `===` / `!==` 比较，或用 `?:`、`Select` 做选择（§2.1）；位运算、`!`、`bits()` 都是编译期错误。不能直接等待枚举信号，写 `await Wait(x === E.M)`。
 - 赋值：写进枚举类型的端口、寄存器、消息字段时，值必须是同一个枚举；裸数字、别的枚举、普通信号都报错。枚举值可以写进同宽的普通信号（SV 里枚举到 `logic` 是合法转换）。
 - 生成：package 写在声明枚举的那个文件的 `.sv` 最前面，每个成员一行。端口与内部线的类型是 `pkg::name`；只有一个写入值时与 move 相与，结果是普通位向量，生成器用 `pkg::name'(...)` 转回枚举；有两个以上不同值时生成 `case`（§6.1.1），各分支直接写枚举值。`Dff(E)` 的寄存器类型是 `pkg::name`，复位值写 `{ reset: E.M }`，缺省为数值 0（生成时写成值为 0 的成员，没有时写 `pkg::name'(0)`）。
 
@@ -670,7 +682,7 @@ export class CmdCtl {
     sent = Output(Cmd),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       last.set(we ? Cmd.WRITE : Cmd.READ);
       Send: await cmd.push({ op: last.val, addr: 0x10 });
       sent.pulse(last.val);
@@ -830,194 +842,99 @@ endmodule
 - 同一个 package 里两个枚举的 SV 成员名不能相同（用 `prefix` 区分）；同一个 package 名在两个 `[fsm.<id>]` 文件里声明是错误。
 - 只放枚举的文件也要有一个（可以为空的）`@FsmGroup` class，并登记为 `[fsm.<id>]`。
 
+### 2.9 命名位、one-hot 掩码与端口分组
+
+完整例子：[reply_ctl.mjs](../../demo/state/fsm/reply_ctl.mjs)。这些写法都不增加硬件端口、状态或握手。
+
+**命名位**。`Dff`（含私有寄存器和 `external: true`）和 `Input` 的普通向量可用 `fields` 给单个位命名。位号从 0 起，不能越界，同一个名字或位号不能重复。没命名的位照常保留。
+
+```js
+const inner = Dff(16, { fields: { armed: 0, rx_ok: 2, ack: 3, ans_active: 8 } });
+const ready = Wire(inner.val.bits("armed"));
+const next = Wire(inner.val.without({ rx_ok: 1, ack: 1 }).with({ ans_active: 1 }));
+```
+
+`bits("armed")` 和 `bits(0)` 一样从有名字的信号取位。`with` 的每项是 `位名: 0` 或 `位名: 1`；`without` 的每项是 `位名: 1`，表示清除该位。两者都返回同宽的新值，可串接。上例 `next` 是 `(inner_val & 16'hfff3) | 16'h0100`。需要写回时调用一次 `inner.set(next)`；同一段中若要按新值分支，要读 `next.bits("ans_active")`，不是 `inner.val`，后者仍是寄存器当前值。
+
+**one-hot 常量**。普通 `@SvEnum` 的数值就是编码；`onehot: true` 的数值是位号：
+
+```js
+@SvEnum({ pkg: "msg_pkg", prefix: "Q", width: 7, onehot: true })
+export class Request { static ACTIVE = 0; static L1 = 1; }
+```
+
+SV 侧直接使用生成的 `msg_pkg::Q_ACTIVE`（`localparam int unsigned`，值为 0）作下标。DSL 侧 `Request.ACTIVE` 是 7 位掩码 `7'h01`，`req_clr.pulse(~Request.ACTIVE)` 只清除第 0 位以外的请求（`7'h7e`）。可用 `|` 合并掩码。`Output(Request)` 与 `Output(7)` 一样是普通向量；不生成 `typedef`，不能指定 `name`。显式 `width` 应取总线宽度，即使最高几位未命名。
+
+**Bundle**。同一组端口在顶层声明一次，也可直接写在参数默认值里：
+
+```js
+const Sideband = Bundle({
+  tx: PushPort(8),
+  rpl: Output(8),
+  req_clr: Output(7),
+});
+```
+
+在主状态机、子状态机的参数列表各写一行 `sbmsg = Sideband,`，调用时写 `await this.respond({ sbmsg })`。在方法内用 `sbmsg.rpl.pulse(...)` 等访问字段。`Input`、`Output`、`Dff`、`PushPort`、`PopPort` 按声明顺序展开，不能嵌套 Bundle。以上端口为 `sbmsg_tx_vld`、`sbmsg_tx_rdy`、`sbmsg_tx_data`、`sbmsg_rpl`、`sbmsg_req_clr`。迁移时用原端口名的公共前缀作为参数名；生成的 SV 不使用 `interface` 或 `struct` 端口。需要附带方法时仍用 `@FsmPort`。
+
 ## 3. 状态与节拍
 
 ### 3.1 原语
 
 | 原语 | 占用拍数 | 是否生成状态 | 生成 |
 |---|---|---|---|
-| `await ch.wait(v)` | ≥ 1 | 是 | `state_is_S & (ch == v)` 作为离开 S 的条件 |
+| `L: await Wait(cond)` | ≥ 1 | 是 | 处在 `L` 时每拍判断 `cond`，为 1 就离开 |
 | `L: await x.push(v)` | ≥ 1 | 是 | 停在 S 期间 `x_vld = 1`、`x_data = v`，`x_rdy` 那一拍离开（§6.2） |
 | `L: r = await x.pop()` | ≥ 1 | 是 | 停在 S 期间 `x_rdy = 1`，`x_vld` 那一拍离开；`r` 是 `x_data`（§6.2） |
 | `L: [r =] await this.sub({...})` | 子状态机的拍数 | 子状态机的状态 | 平铺展开：子状态机的状态并入调用方，名字加前缀 `L_`（§5） |
 | `Instance(this.fsm, {...})` | — | 否 | 独立运行的实例，只通过端口连接的信号和 channel 通信（§5.3） |
 | `const reg = Caller(this.sub, {...})` … `L: [r =] await reg.call({...})` | ≥ 2 | 是（`L_REQ`、`L_RSP`） | 共享的服务实例：推送参数、弹出结果（§5.4） |
-| `const f = x.push(v)` … `await Promise.all([...])` | 等全部 Future 完成 | 是 | fork / join（§6.3，未实现） |
 | `Name: await …` | 0 | 否 | 给该 `await` 的状态命名（§3.5） |
 | `while` / `do…while` / `break` / `continue` | 0 | 否 | 控制流图上的回边与出口（§3.6） |
 | `[L:] [r =] await Escape(c, task)` | 任务的拍数 | 任务的状态 | 出错出口：任务里每个状态多一条「`c` 成立就离开任务」的出口，接着执行调用之后的语句（§3.7） |
 
+`Wait` 只接受**一个 1 位条件表达式**。高电平写 `Wait(go)`，低电平写 `Wait(!go)`；多位信号和枚举先做比较，如 `Wait(mode === 3)`、`Wait(op === Op.READ)`。不能把期望值作为第二个参数。`Wait` 必须由 `await` 等待，或作为 `Escape` 的任务写成 `L: await Escape(abort, Wait(ready));`（§3.7）。它不启动独立进程，也不返回数据。
+
+**旧源码迁移**：信号方法 `.wait` 和隐式组合线声明都已取消。把 `x.wait(1)`、`x.wait(0)`、`mode.wait(v)` 分别换成 `Wait(x)`、`Wait(!x)`、`Wait(mode === v)`；`(a | b).wait(1)` 改为 `Wait(a | b)`。把 `const c = a | b` 改为 `const c = Wire(a | b)`。导入示例：`import { Wait, Wire } from "../.autowire/dsl/fsm/dsl.mjs";`（路径相对源文件）。
+
 ### 3.2 段与状态的对应（核心规则）
 
-第 K 个 `await` 与第 K+1 个 `await` 之间的段，在 `action.enter.S(K+1)` 这一拍执行，其中：
+先展开子流程，再看相邻的等待点。离开当前状态的那一拍，组合逻辑按当拍输入和寄存器值选择一条路径，执行路径上的动作，进入下一个等待状态。分支本身不占拍。没有分支、没有其他入口时，进入下一状态的条件就是「处在当前状态且等待条件成立」；有分支时还要考虑路径条件（§4）。
 
-```text
-action.enter.S(K+1) = state_is_S(K) & cond(K)
-```
-
-S(K+1) 是第 K+1 个 `await` 的等待状态，名字是该 `await` 语句上的标签。段里的动作写在标签之前，发生在进入这个状态的那一拍：读法是「做完这些动作，进入 SendMsg 等待」。
-
-初稿的例子（先等 `cond_init`，再同时向两个 FIFO 发消息并等两边完成，最后等 `cond_a`）：
+把下面的循环填入 §2.2 的 `fsm_drive_signal`。需求是**有请求就选一路发送**，不是同时向两个 FIFO 发送：
 
 ```js
-@Fsm({ exportState: true })
-async fsm_drive_signal({
-  // conditions
-  cond_init = Input(1),
-  cond_a = Input(1),
-  // FIFO send ports
-  fifo_a = PushPort(8),
-  fifo_b = PushPort(8),
-}) {
-  while (true) {
-    IDLE:    await cond_init.wait(1);               // IDLE 等 cond_init
-    const a_done = fifo_a.push(0x00);               // 发送放在 SendMsg 里进行
-    const b_done = fifo_b.push(0x10);
-    SendMsg: await Promise.all([a_done, b_done]);   // SendMsg 等两个 push 完成
-    MsgSent: await cond_a.wait(1);                  // MsgSent 等 cond_a；之后是循环体末尾（§3.4）
+while (true) {
+  IDLE: await Wait(cond_a | cond_b);
+  if (cond_a) {
+    SendA: await fifo_a.push(0x00);
+  } else {
+    SendB: await fifo_b.push(0x10);
   }
 }
 ```
 
-```mermaid
-stateDiagram-v2
-  [*] --> IDLE
-  IDLE --> SEND_MSG: cond_init / push a, push b
-  SEND_MSG --> MSG_SENT: a 完成 & b 完成
-  MSG_SENT --> IDLE: cond_a / 循环体末尾
-```
-
-生成的 SV（`exportState: true`，§6.5）：
+对应 `comb_state` 中 `IDLE` 的次态选择（这里没有动作或状态导出需要 `state_move`，只生成 `state_next`）：
 
 ```systemverilog
-package fsm_drive_signal_pkg;
-  typedef enum logic [1:0] {
-    IDLE,
-    SEND_MSG,
-    MSG_SENT
-  } fsm_drive_signal_state_e;
-
-  typedef struct packed {
-    logic MSG_SENT;
-  } fsm_drive_signal_enter_t;
-
-  typedef struct packed {
-    fsm_drive_signal_enter_t enter;
-  } fsm_drive_signal_action_t;
-
-  function automatic fsm_drive_signal_action_t fsm_drive_signal_build_action(
-    input fsm_drive_signal_state_e nxt,
-    input logic move
-  );
-    fsm_drive_signal_action_t a;
-    a = '0;
-    if (move) begin
-      a.enter.MSG_SENT = (nxt == MSG_SENT);
-    end
-    return a;
-  endfunction
-endpackage
-
-module fsm_drive_signal
-  import fsm_drive_signal_pkg::*;
-(
-  // clock and reset
-  input  logic                    clk,
-  input  logic                    rst_n,
-  // conditions
-  input  logic                    cond_init,
-  input  logic                    cond_a,
-  // FIFO send ports
-  output logic                    fifo_a_vld,
-  input  logic                    fifo_a_rdy,
-  output logic [7:0]              fifo_a_data,
-  output logic                    fifo_b_vld,
-  input  logic                    fifo_b_rdy,
-  output logic [7:0]              fifo_b_data,
-  // exportState
-  output logic                    state_set_o,
-  output fsm_drive_signal_state_e state_next_o,
-  output fsm_drive_signal_state_e state_val_o
-);
-  fsm_drive_signal_state_e state_val, state_next;
-  logic                    state_move;
-  fsm_drive_signal_action_t action;
-  logic                    join_SEND_MSG, a_done, a_fin_val, b_done, b_fin_val;
-
-  assign join_SEND_MSG = (a_done | a_fin_val) & (b_done | b_fin_val);
-
-  always_comb begin : comb_state
-    {state_move, state_next} = {1'b0, state_val};
-    unique case (state_val)
-      IDLE:
-        if (cond_init) begin
-          {state_move, state_next} = {1'b1, SEND_MSG};
-        end
-      SEND_MSG:
-        if (join_SEND_MSG) begin
-          {state_move, state_next} = {1'b1, MSG_SENT};
-        end
-      MSG_SENT:
-        if (cond_a) begin
-          {state_move, state_next} = {1'b1, IDLE};
-        end
-      default:
-        state_next = IDLE;
-    endcase
-  end
-
-  assign action = fsm_drive_signal_pkg::fsm_drive_signal_build_action(state_next, state_move);
-
-  always_ff @(posedge clk or negedge rst_n) begin : ff_state
-    if (!rst_n) begin
-      state_val <= IDLE;
+IDLE:
+  if (cond_a | cond_b) begin
+    if (cond_a) begin
+      state_next = SEND_A;
     end else begin
-      state_val <= state_next;
+      state_next = SEND_B;
     end
   end
-
-  // fifo_a.push(0x00): vld held in SEND_MSG until the handshake
-  assign fifo_a_vld  = (state_val == SEND_MSG) & ~a_fin_val;
-  assign fifo_a_data = 8'h00;
-  assign a_done      = fifo_a_vld & fifo_a_rdy;
-  always_ff @(posedge clk or negedge rst_n) begin : ff_a_fin
-    if (!rst_n) begin
-      a_fin_val <= 1'b0;
-    end else if (a_done | action.enter.MSG_SENT) begin
-      a_fin_val <= ~action.enter.MSG_SENT;
-    end
-  end
-
-  // fifo_b.push(0x10)
-  assign fifo_b_vld  = (state_val == SEND_MSG) & ~b_fin_val;
-  assign fifo_b_data = 8'h10;
-  assign b_done      = fifo_b_vld & fifo_b_rdy;
-  always_ff @(posedge clk or negedge rst_n) begin : ff_b_fin
-    if (!rst_n) begin
-      b_fin_val <= 1'b0;
-    end else if (b_done | action.enter.MSG_SENT) begin
-      b_fin_val <= ~action.enter.MSG_SENT;
-    end
-  end
-
-  // exportState
-  assign state_set_o  = state_move;
-  assign state_next_o = state_next;
-  assign state_val_o  = state_val;
-endmodule
 ```
 
-| DSL | SV |
-|---|---|
-| `IDLE:` / `SendMsg:` / `MsgSent:` 标签 | 状态类型 `fsm_drive_signal_state_e` 的成员 `IDLE` / `SEND_MSG` / `MSG_SENT`：标签转成大写下划线（§3.5） |
-| `await cond_init.wait(1)` 在 IDLE | 次态块的 `IDLE` 分支：`if (cond_init)` 里写 `{state_move, state_next} = {1'b1, SEND_MSG}`；`action` 的成员由 `fsm_drive_signal_build_action` 从它译出（这里只有 `action.enter.MSG_SENT` 被用到） |
-| 段内 `fifo_a.push(0x00)` | 停在 `SEND_MSG` 期间 `fifo_a_vld = 1`，握手过的分支由 `a_fin_val` 停发（§6.2、§6.3） |
-| `await Promise.all([a_done, b_done])` | `join_SEND_MSG` 与 `a_fin_val` / `b_fin_val`（§6.3） |
-| 循环体末尾 | 回边 `MSG_SENT → IDLE`：回到 `while (true)` 开头的入口状态（§3.4） |
+- 两者同拍为 1 时，`if (cond_a)` 让 A 优先。B 不会排队；若 B 是不能丢的脉冲，需要显式记录或由对端保持请求。
+- 进入 `SEND_A` 后只等 `fifo_a` 握手，不再检查 `cond_b`。发送完成就回 `IDLE`；`SEND_B` 对称。要让两路各自持续服务请求，必须拆进程（§5.3）。
+- 同一条边可以有多个动作。可运行的 [msg_ctl.mjs](../../demo/state/fsm/msg_ctl.mjs) 在 `(rx_vld & !full)` 成立时同时驱动 `wr_en` 和 `wr_data`，根据 `rx_err` 选择数据，不增加控制状态（完整 SV 见 §6.1.1）。
+
 
 ### 3.3 等待从进入后的第一拍开始
 
-**决定**：进入 S 的那一拍属于上一个状态；S 从下一拍开始判断自己的条件。所以每个 `wait` 至少占 1 拍，哪怕条件在进入时已经成立。两个连续的 `ALWAYS_1.wait(1)` 占 2 拍。这让「一个 `await` = 一个状态 = 至少一拍」成立，状态计数和时序可从源码直接读出。
+**决定**：进入 S 的那一拍属于上一个状态；S 从下一拍开始判断自己的条件。所以每个 `Wait` 至少占 1 拍，哪怕条件在进入时已经成立。两个连续的 `Wait(ALWAYS_1)` 占 2 拍。按展开后的等待原语计数，不按源码里 `await` 的个数计数：子流程调用本身不增加等待，`Caller` 的一次调用则有请求和响应两个等待状态。
 
 ### 3.4 有结束与无结束：`while (true)` 与 `return`
 
@@ -1026,12 +943,12 @@ endmodule
 | | 顶层 `@Fsm` | 子状态机（未装饰的方法，§5） |
 |---|---|---|
 | 语义 | 无结束：一直运行 | 有结束：每次调用都要返回 |
-| 写法 | 方法体是 `while (true) { … }`；只跑一次的流程最后停在陷阱状态（`await ALWAYS_0.wait(1)`） | 走到方法末尾或执行 `return` |
+| 写法 | 方法体是 `while (true) { … }`；只跑一次的流程最后停在陷阱状态（`await Wait(ALWAYS_0)`） | 走到方法末尾或执行 `return` |
 | `return` | 编译期报错 | 回到调用点之后继续；`return x` 的值给调用方的 `let` |
 | 能走到方法末尾 | 编译期报错 | 回到调用点之后继续；有 `return x` 的子状态机，每条路都要 `return` 一个值 |
 
 - **顶层的 `while (true)`**：循环体末尾的段在最后一次 move 那一拍执行，然后回到循环开头，也就是第一个 `await` 的状态（复位后的初始状态）。`continue` 同样回到开头，用来跳过循环体剩下的代码（例如恢复流程之后不走正常流程，§3.7）。生成的 SV 里这条回边就是「回到入口」的那条边。
-- 顶层方法体只能是一条 `while (true)`，前后不能有其他语句；`SvPackage` 调用结果、组合运算这类 `const` 定义（不是动作，§2.3）可以写在循环之前。
+- 顶层方法体的控制流只能是一条 `while (true)`；循环前可以写 `const` / `let` 声明和 `Instance(...)`。例如 `const below = Wire(num_pkg.lt_s8(err, limit))` 声明的是持续驱动的组合线，不是复位时执行一次的动作。
 - `while (true)` 循环体里第一个 `await` 之前不能有动作：复位进入时没有 move 那一拍，这些动作在复位后的第一轮执行不到，只在回边上执行，前后不一致。复位后要做的事写在第一个等待之后。`await Escape(c, task)` 本身是等待，可以是循环体的第一条语句（§3.7.1）。
 - 顶层里 `break` 跳出 `while (true)` 会走到方法末尾，编译期报错；`break` 之后紧接陷阱状态的写法除外，因为陷阱状态之后的代码不可达。
 - 无限循环只接受 `while (true)`，`for (;;)` 仍然禁止（§3.6）。
@@ -1053,8 +970,8 @@ ES 标签还能挂在循环和块上。编译器按**标签挂在什么语句上
 
 ES 规定 `break L` / `continue L` 只能指向**包住**当前语句的那条语句的标签。状态标签挂在 `await` 表达式语句上，它不包住任何语句，所以 `break 状态名` / `continue 状态名` 一定是语法错误（`@babel/parser` 报 `Unsyntactic break.`，Bun 报 `There is no containing label named "…"`，均实测）。状态标签和跳转标签因此不会混淆。
 
-- 状态标签所在的语句必须从一个产生状态的 `await` 开始求值：`await x.wait(…)`、`await x.push(…)`、`await x.pop()`、`await Promise.all(…)`，或子状态机、接口 async 方法的调用（标签成为被调用方状态名的前缀，§5）。可以是表达式语句或赋值（`Scan: r = await this.sub({...});`）。
-- 一条语句只能有一个标签。`A: B: await x.wait(1);` 在 ES 里合法（实测），但会让一个状态有两个名字，编译期报错。
+- 状态标签所在的语句必须从一个产生状态的 `await` 开始求值：`await Wait(…)`、`await x.push(…)`、`await x.pop()`，或子状态机、接口 async 方法的调用（标签成为被调用方状态名的前缀，§5）。可以是表达式语句或赋值（`Scan: r = await this.sub({...});`）。
+- 一条语句只能有一个标签。`A: B: await Wait(x);` 在 ES 里合法（实测），但会让一个状态有两个名字，编译期报错。
 - 声明语句不能带标签：`S: const x = await …` 是 ES 语法错误（`Cannot use a declaration in a single-statement context`，实测）。需要返回值时先 `let r;`，再写带标签的赋值。
 - ES 只禁止嵌套的同名标签。同一方法内的所有状态名必须唯一，由编译器检查。
 - 标签必须是合法的 SV 标识符。ES 标识符允许 Unicode 和以 `$` 开头，SV 不允许，由编译器检查。
@@ -1075,7 +992,6 @@ ES 规定 `break L` / `continue L` 只能指向**包住**当前语句的那条�
 
 - **每个环至少经过一个 `await`（决定）**。没有 `await` 的环在硬件里是组合环，编译期报错。有了这条，「从一个 `await` 走到下一个 `await`」一定会停。
 - **不支持 `for`（决定）**，包括计数循环和 `for…of`。编译期展开计数循环会让状态数乘以次数，嵌套时相乘；而且 JS 的循环变量不是信号，DSL 也没有 `+`。计数交给外部计数器（脉冲清零、加一，「到数」作为条件读回），或写成用户函数（§2.3）。
-- 一次迭代里发起的 Future（不带 `await` 的 `push` / `pop`）必须在同一次迭代内 join，否则就是悬空 Future（§6.3）。
 - 段被分支或循环条件分成几截时，条件之前的动作挂在 **`action.leave.S`**（S 的离开脉冲，不管去哪个状态），条件之后的动作挂在具体的 `action.enter.T`。`enter` / `leave` 只含被动作用到的状态，由 `<模块名>_build_action` 从 `state_val` / `state_next` / `state_move` 译出，不在次态块里赋值（§6.5）。
 - `action.enter.T` 只在进入 T 的所有边都执行同一个动作时使用。到达同一个 T 的几条边若动作不同（例如末段回到入口和恢复流程走完回到入口），动作挂在各自的 `action.leave.S`、`action.border.<名字>` 或单边的 `action.move.<S>_to_<T>` 上，不挂在共用的 `action.enter.T` 上（§3.7.1）。
 - **控制信号命名（决定）**：都是规范化 `action` 结构体（`<module>_action_t`，`{ [enter][, leave][, move][, border] }`，只有被用到的部分）的成员，每个成员只在对应的 move 那一拍为 1。
@@ -1107,15 +1023,15 @@ async burst_ctl({
   ack = Input(1),
 }) {
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     while (more) {
       req.pulse();
-      Fetch: await req_rdy.wait(1);
+      Fetch: await Wait(req_rdy);
       while (burst) {
-        Beat: await beat_vld.wait(1);
+        Beat: await Wait(beat_vld);
         beat_ack.pulse();
       }
-      Ack: await ack.wait(1);
+      Ack: await Wait(ack);
     }
   }
 }
@@ -1267,7 +1183,6 @@ endmodule
 - 块标签只能 `break`，等于一条向前的边，不形成环。
 - `break` 之后的动作（例如循环后面的 `found.pulse()`）由所有到达那里的边共用，挂在 `action.enter.<目标状态>` 上。
 - 要跳到任意指定状态（例如 `FATAL`）时，ES 没有 `goto`，用 §3.7 的 `Escape` 加分支。
-- 被 `Escape` 保护的任务正常结束时不做 §3.7 的在途清理，所以任务里发起的 Future 必须在任务结束之前已经 join（§6.3）。
 
 DSL（二维扫描，找到即结束）：
 
@@ -1288,16 +1203,16 @@ async scan_ctl({
   found = Output(1),
 }) {
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     Outer: while (row_more) {
-      Row: await row_rdy.wait(1);
+      Row: await Wait(row_rdy);
       while (col_more) {
-        Col: await col_rdy.wait(1);
+        Col: await Wait(col_rdy);
         if (hit) break Outer;   // found: stop the whole scan
       }
     }
     found.pulse();
-    Report: await ack.wait(1);
+    Report: await Wait(ack);
   }
 }
 ```
@@ -1446,8 +1361,8 @@ async work({
   b_done = Input(1),
 }) {
   do {
-    Work0: await a_done.wait(1);
-    Work1: await b_done.wait(1);
+    Work0: await Wait(a_done);
+    Work1: await Wait(b_done);
   } while (more);
 }
 
@@ -1463,7 +1378,7 @@ async work_or_recover({
   await Escape(err, this.work({ more, a_done, b_done }));   // 内层：可恢复错误
   if (err) {                                // 出错那一拍 err 仍成立
     clr.pulse();
-    Recovery: await rec_done.wait(1);       // 恢复完 → 回到调用方
+    Recovery: await Wait(rec_done);         // 恢复完 → 回到调用方
   }
 }
 
@@ -1483,13 +1398,13 @@ async work_ctl({
   halt = Dff(1),
 }) {
   while (true) {
-    IDLE: await go.wait(1);                 // 第一个 await = 复位后的初始状态
+    IDLE: await Wait(go);                   // 第一个 await = 复位后的初始状态
     if (more) {
       // 外层：致命错误，覆盖工作状态和恢复状态
       await Escape(fatal, this.work_or_recover({ more, a_done, b_done, err, rec_done, clr }));
       if (fatal) {
         halt.set(1);
-        FATAL: await ALWAYS_0.wait(1);      // 陷阱状态：条件永不成立
+        FATAL: await Wait(ALWAYS_0);        // 陷阱状态：条件永不成立
       }
     }
   }
@@ -1648,18 +1563,18 @@ endmodule
 | 外层 `await Escape(fatal, this.work_or_recover(...))` | 标签组 `WORK0, WORK1, RECOVERY:`（任务里的全部状态，含 `err` 的恢复状态 `RECOVERY`）下最前面的 `if (fatal)`，只写一次 |
 | `if (err) { clr.pulse(); ... }` | `clr = action.enter.RECOVERY`：所有出错出口共用。`if (err)` 本身不出现在 SV 里：出错出口上它一定成立，正常结束时一定不成立 |
 | 恢复流程走完、循环体末尾 | `RECOVERY` 的 `rec_done` → `IDLE`（§3.4） |
-| `FATAL: await ALWAYS_0.wait(1)` | `FATAL: state_next = FATAL`，复位之外不再离开 |
+| `FATAL: await Wait(ALWAYS_0)` | `FATAL: state_next = FATAL`，复位之外不再离开 |
 
 规则：
 
-- **任务**：`Escape` 的第二个参数是下面几种之一，直接写调用，不写 `await`（`await` 写在 `Escape` 前面）：`x.wait(v)`、`s.push(v)`、`q.pop()`、子状态机调用 `this.sub({ ... })`（含接口的 async 方法，§2.6）、另一个 `Escape(...)`。要保护由几个状态组成的一段流程，就把这段流程写成子状态机（§5）。任务的值原样传出：`r = await Escape(c, q.pop())`、`r = await Escape(c, this.sub({ ... }))`。
+- **任务**：`Escape` 的第二个参数是下面几种之一，直接写调用，不写 `await`（`await` 写在 `Escape` 前面）：`Wait(cond)`、`s.push(v)`、`q.pop()`、子状态机调用 `this.sub({ ... })`（含接口的 async 方法，§2.6）、另一个 `Escape(...)`。要保护由几个状态组成的一段流程，就把这段流程写成子状态机（§5）。任务的值原样传出：`r = await Escape(c, q.pop())`、`r = await Escape(c, this.sub({ ... }))`。
 - **作用范围**：`c` 作用于任务里的每个状态，包括子状态机里的循环、分支和里面再写的 `Escape`；不作用于调用之后的语句。所以上例 `Recovery` 不会被 `err` 打断；它在 `work_or_recover` 里面，仍受外层 `fatal` 约束。
 - **优先级（决定）**：出错条件排在状态自身条件之前。多层同时成立时外层优先：外层包住内层，语义上更严重。
-- **恢复流程写在调用之后**：出错出口和正常结束都到达调用之后的语句，区别只在 `c` 的值。同一段在同一拍里执行，一个条件在这一拍只有一个值，生成器按这一点化简分支：从 `c` 的出错出口离开时，`c` 为真，排在它外层的出错条件为假；任务正常结束时，覆盖这个状态的所有出错条件为假，状态自己的离开条件为真；段里前面判断过的条件，后面再判断时取同一个值。所以 `if (c) { 恢复流程 }` 只在出错出口上执行，SV 里不会再判断一次 `c`。一条语句里嵌套两个 `Escape` 时依次判断：`await Escape(a, Escape(b, x.wait(1))); if (a) { ... } else if (b) { ... }`。不需要恢复流程时可以不写 `if`。
-- **条件要有名字（决定）**：`c` 只能是一个 1 位的具名信号（端口、`const` 组合线、`Dff` 的值）或它的取反：`Escape(fatal, ...)`、`Escape(!en, ...)`。复合条件先用 `const` 起名（§2.5），生成一条 `assign`，再交给 `Escape`：
+- **恢复流程写在调用之后**：出错出口和正常结束都到达调用之后的语句，区别只在 `c` 的值。同一段在同一拍里执行，一个条件在这一拍只有一个值，生成器按这一点化简分支：从 `c` 的出错出口离开时，`c` 为真，排在它外层的出错条件为假；任务正常结束时，覆盖这个状态的所有出错条件为假，状态自己的离开条件为真；段里前面判断过的条件，后面再判断时取同一个值。所以 `if (c) { 恢复流程 }` 只在出错出口上执行，SV 里不会再判断一次 `c`。一条语句里嵌套两个 `Escape` 时依次判断：`await Escape(a, Escape(b, Wait(x))); if (a) { ... } else if (b) { ... }`。不需要恢复流程时可以不写 `if`。
+- **条件要有名字（决定）**：`c` 只能是一个 1 位的具名信号（端口、`Wire` 组合线、`Dff` 的值）或它的取反：`Escape(fatal, ...)`、`Escape(!en, ...)`。复合条件先用 `Wire` 起名（§2.5），再交给 `Escape`：
 
   ```js
-  const abort = want_disable | want_link_reset;   // assign abort = want_disable | want_link_reset;
+  const abort = Wire(want_disable | want_link_reset);   // assign abort = want_disable | want_link_reset;
   ...
   await Escape(abort, this.train({ ... }));
   if (abort) { ... }
@@ -1681,9 +1596,9 @@ endmodule
   }
   ```
 
-- **陷阱状态**：写成 `await ALWAYS_0.wait(1)`，复位之外永不离开。
+- **陷阱状态**：写成 `await Wait(ALWAYS_0)`，复位之外永不离开。
 - **恢复流程的入口**：`if (c)` 里第一个 `await` 之前的动作，在那个状态只从出错出口进入时挂在 `action.enter.<恢复流程的第一个状态>` 上，与循环开头多前驱的处理一致（§3.6）；它还有别的入边时挂在 `action.border.<名字>` 上（见下）。
-- **在途工作的清理（决定）**：平铺展开进来的子状态机状态就是任务里的状态，受 `Escape` 约束，不需要额外的 `abort` 口。例化的实例是独立进程，不受父级 `Escape` 影响；要它中止，父级通过 channel 发消息。`Caller` 的调用（§5.4）不能放在 `Escape` 下面（直接作任务，或在被保护的子状态机里）：出错出口会把服务实例留在调用中途，下一次调用就会卡住。作者声明的 `Dff` 保持原值，需要复位就在恢复流程里显式 `set`。在 push / pop 状态经出错出口离开，`vld` / `rdy` 在出错条件成立的那一拍就撤掉（生成 `(state_val == S) & !c`），对端不会完成一个状态机没有接收的握手；撤掉 `vld` 是否被对端协议允许由作者负责（§10）。状态只在一个 `Escape` 下面时直接写它的条件；在几层 `Escape` 下面时，生成器为这组条件的或声明一根门控线，以最内层的 `Escape` 命名（`assign esc_abort = !en | fatal | abort;`），各握手写成 `(state_val == S) & !esc_abort`，不在每一行重复整条表达式。同名的门控线内容不同时（同一个条件出现在不同的外层下面）加 `_1`、`_2`。Future（§6.3）实现后，任务里发起、尚未 join 的 Future 随出错出口放弃，生成器把它们的 `fin` 清零。
+- **在途工作的清理（决定）**：平铺展开进来的子状态机状态就是任务里的状态，受 `Escape` 约束，不需要额外的 `abort` 口。例化的实例是独立进程，不受父级 `Escape` 影响；要它中止，父级通过 channel 发消息。`Caller` 的调用（§5.4）不能放在 `Escape` 下面（直接作任务，或在被保护的子状态机里）：出错出口会把服务实例留在调用中途，下一次调用就会卡住。作者声明的 `Dff` 保持原值，需要复位就在恢复流程里显式 `set`。在 push / pop 状态经出错出口离开，`vld` / `rdy` 在出错条件成立的那一拍就撤掉（生成 `(state_val == S) & !c`），对端不会完成一个状态机没有接收的握手；撤掉 `vld` 是否被对端协议允许由作者负责（§10）。状态只在一个 `Escape` 下面时直接写它的条件；在几层 `Escape` 下面时，生成器为这组条件的或声明一根门控线，以最内层的 `Escape` 命名（`assign esc_abort = !en | fatal | abort;`），各握手写成 `(state_val == S) & !esc_abort`，不在每一行重复整条表达式。同名的门控线内容不同时（同一个条件出现在不同的外层下面）加 `_1`、`_2`。
 - **`IDLE` 由作者写**：顶层状态机的初始状态就是第一个 `await` 的标签，`IDLE`、`FATAL`、`Recovery` 都是作者起的名字，不是保留字。
 - **出错出口与 `action.leave.S`**：经 `Escape` 离开 S 时执行的是调用之后的那一段，不执行 S 后面的段。`action.leave.S` 表示「这一拍离开 S」，出错出口也算；所以 S 段里的动作只在 S 自己的条件成立时执行，带出错出口的状态，其段动作由 `action.move.S_to_T` 一类信号驱动，不会是 `action.leave.S`（§3.7.1 的 `action.move.RUN_to_IDLE`）。出错出口与正常出口到达同一个 T、动作又不同时，仍只有一个 `action.move.S_to_T`，区别写成驱动块里对出错条件的 `if`（§3.6）。
 - **任务只判断一次（决定）**：同一个 `Escape` 覆盖的状态在 `comb_state` 的 `unique case (state_val)` 里合成一组标签（`WORK0, WORK1, RECOVERY:`），出错条件写一次；`else` 里再嵌套 `unique case (state_val)` 写各状态自己的去向，内层的 `Escape` 同样处理。状态寄存器和 enum 不变，只是次态块的写法。
@@ -1694,8 +1609,8 @@ endmodule
 | 2.9 的写法 | 2.10 的写法 |
 |---|---|
 | `try { Escape(c); 流程 } catch { 恢复 }` | 流程写成子状态机 `sub`；`await Escape(c, this.sub({ ... })); if (c) { 恢复 }` |
-| `try` 块里只有一个等待 | `L: await Escape(c, x.wait(1)); if (c) { 恢复 }` |
-| `Escape(a \| b, "abort")` | `const abort = a \| b;`，再 `Escape(abort, ...)` |
+| `try` 块里只有一个等待 | `L: await Escape(c, Wait(x)); if (c) { 恢复 }` |
+| `Escape(a \| b, "abort")` | `const abort = Wire(a \| b);`，再 `Escape(abort, ...)` |
 | `try` 块里的 `while (m) { ... }` 等可以不经过状态的流程 | 判断移到调用外面，任务里写 `do … while (m)` |
 | `try` 块开头的 `if (x) throw Raise();` | `if (!x) { await Escape(c, ...); if (!c) continue; }`，后面写恢复流程 |
 | `catch` 末尾的 `continue` | `if (c) { 恢复; continue; }` |
@@ -1714,9 +1629,9 @@ async run({
   stop = Input(1),
   active = Dff(1),
 }) {
-  IDLE: await go.wait(1);
+  IDLE: await Wait(go);
   active.set(1);
-  Run:  await stop.wait(1);
+  Run:  await Wait(stop);
   active.set(0);
 }
 
@@ -1737,7 +1652,7 @@ async soft_rst_ctl({
     if (force_reset) {
       active.set(0);                    // cleanup: the author decides what to clear
       clean_start.pulse();
-      RESET: await clean_done.wait(1);  // cleanup done → loop body end → IDLE
+      RESET: await Wait(clean_done);    // cleanup done → loop body end → IDLE
     }
   }
 }
@@ -1862,13 +1777,13 @@ endmodule
 | 被保护的 `run` 含第一个 `await` | `IDLE` 也在标签组 `IDLE, RUN:` 里，受同一个 `if (force_reset)` 约束 |
 | `if (force_reset)` 里的 `active.set(0)`、`clean_start.pulse()` | `action.enter.RESET`：所有出错出口共用 |
 | `run` 末尾的 `active.set(0)` | `action.move.RUN_to_IDLE`：只在 `stop` 成立时发出；`RUN → RESET` 和 `RESET → IDLE` 都不执行它，所以既不是 `action.leave.RUN` 也不是 `action.enter.IDLE`（§3.6） |
-| `RESET: await clean_done.wait(1)` 之后到循环体末尾 | `RESET` 的 `clean_done` → `IDLE` |
+| `RESET: await Wait(clean_done)` 之后到循环体末尾 | `RESET` 的 `clean_done` → `IDLE` |
 
-- 与强制复位的区别：RESET 是普通状态，进入时执行恢复流程里的清理动作，等待清理完成；作者声明的 `Dff` 不会自动回到复位值，要清什么在恢复流程里显式 `set`。生成器只按 §3.7 清理在途的 `pending` / `fin` 和子状态机。
+- 与强制复位的区别：RESET 是普通状态，进入时执行恢复流程里的清理动作，等待清理完成；作者声明的 `Dff` 不会自动回到复位值，要清什么在恢复流程里显式 `set`。经 `Escape` 退出时只撤掉当前流程的在途握手，不复位独立实例（§3.7）。
 - `force_reset` 是保持为高的电平时，上面的写法会在清理完成后回到 `IDLE` 一拍，再被拉回 `RESET`，每轮重新清理一次。要在 `force_reset` 撤掉之前一直停在 `RESET`，写成：
 
   ```js
-  RESET: await (clean_done & !force_reset).wait(1);
+  RESET: await Wait(clean_done & !force_reset);
   ```
 
 - 和其他出错条件一起用时，把软复位的 `Escape` 放在最外层：外层优先（§3.7），复位压过所有内层的出错条件。
@@ -1876,7 +1791,7 @@ endmodule
 
 #### 3.7.2 示例：多级错误逐级退出
 
-三个错误等级 `e0` < `e1` < `e2`。WORK 期间任何一级都可能直接出现；进入哪一级，就从那一级的清理开始，逐级做到等级 0，再回到 `IDLE` 重新开始。写法是**一个 `Escape` 加恢复流程里的嵌套 `if` 贯穿**，与 C 语言 `switch` 不写 `break` 往下贯穿同理，不需要多层 `Escape`，也不需要额外的优先级规则。三个等级的或是复合条件，先用 `const failed` 起名。
+三个错误等级 `e0` < `e1` < `e2`。WORK 期间任何一级都可能直接出现；进入哪一级，就从那一级的清理开始，逐级做到等级 0，再回到 `IDLE` 重新开始。写法是**一个 `Escape` 加恢复流程里的嵌套 `if` 贯穿**，与 C 语言 `switch` 不写 `break` 往下贯穿同理，不需要多层 `Escape`，也不需要额外的优先级规则。三个等级的或是复合条件，先用 `Wire` 把它命名为 `failed`。
 
 DSL：
 
@@ -1888,8 +1803,8 @@ async work({
   b_done = Input(1),
 }) {
   do {
-    Work0: await a_done.wait(1);
-    Work1: await b_done.wait(1);
+    Work0: await Wait(a_done);
+    Work1: await Wait(b_done);
   } while (more);
 }
 
@@ -1913,22 +1828,22 @@ async err_ctl({
   c1_start = Output(1),
   c2_start = Output(1),
 }) {
-  const failed = e0 | e1 | e2;               // a compound condition gets a name first
+  const failed = Wire(e0 | e1 | e2);         // a compound condition gets a name first
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     if (more) {
       await Escape(failed, this.work({ more, a_done, b_done }));   // any level leaves the work
       if (failed) {
         if (e1 | e2) {                       // sampled in the escape cycle
           if (e2) {
             c2_start.pulse();
-            Clean2: await c2_done.wait(1);
+            Clean2: await Wait(c2_done);
           }
           c1_start.pulse();                  // level 2 done: fall through to level 1
-          Clean1: await c1_done.wait(1);
+          Clean1: await Wait(c1_done);
         }
         c0_start.pulse();                    // every path ends at level 0
-        Clean0: await c0_done.wait(1);       // loop body end → IDLE
+        Clean0: await Wait(c0_done);         // loop body end → IDLE
       }
     }
   }
@@ -2098,7 +2013,7 @@ endmodule
 
 | DSL | SV |
 |---|---|
-| `const failed = e0 \| e1 \| e2;` | `assign failed = e0 \| e1 \| e2;` |
+| `const failed = Wire(e0 \| e1 \| e2);` | `assign failed = e0 \| e1 \| e2;` |
 | `await Escape(failed, this.work(...))` | 标签组 `WORK0, WORK1:` 下最前面的 `if (failed)`，只写一次 |
 | `if (failed)` 里的分支条件 | 在出错那一拍采样，并进同一个分支，选出第一个清理状态；`if (failed)` 本身不再判断 |
 | 嵌套 `if` 之后的代码 | 清理状态之间固定的向下跳转：`CLEAN2 → CLEAN1 → CLEAN0` |
@@ -2106,7 +2021,7 @@ endmodule
 
 - **进入点**：WORK 期间出现哪一级就直接进哪一级的清理，不经过更高等级的清理状态。同一拍出现多级时，嵌套 `if` 的顺序决定先处理高等级；因为每条路线都会经过所有更低等级，低等级的清理不会漏。
 - **清理期间的新错误**：恢复流程不在 `Escape` 的任务里，清理不会被打断。`Clean2` 期间来的 `e1` 不需要处理，后面本来就会经过 `Clean1`；`Clean0` 期间来的 `e2` 不处理，回到 `IDLE`、重新进入 WORK 时若仍为高，会再触发一次。需要清理中途升级时，把升级条件写进对应清理状态的 `await` 条件，或在清理段里加分支。
-- **为什么不用 `do…while` + `break` 退出 WORK**：`break` 只在它所在的段执行时生效，也就是前一个 `await` 条件成立、离开状态的那一拍。停在 `Work0` 等不来 `a_done` 时，`break` 没有机会执行。要用 `break`，每个 `await` 都得改成 `await (a_done | e0 | e1 | e2).wait(1)` 再加判断分支；`Escape` 就是替作者在任务里每个状态、每一拍检查出错条件。
+- **为什么不用 `do…while` + `break` 退出 WORK**：`break` 只在它所在的段执行时生效，也就是前一个 `await` 条件成立、离开状态的那一拍。停在 `Work0` 等不来 `a_done` 时，`break` 没有机会执行。要用 `break`，每个 `await` 都得改成 `await Wait(a_done | e0 | e1 | e2)` 再加判断分支；`Escape` 就是替作者在任务里每个状态、每一拍检查出错条件。
 - 错误等级通常是保持为高的电平。若是单拍脉冲，它在出错那一拍有效，恢复流程的分支条件也在同一拍采样，不会丢。
 
 ## 4. 分支
@@ -2128,7 +2043,7 @@ export class StepCtl {
     b_send_vld = Output(1),
   }) {
     while (true) {
-      StepA: await cond_a.wait(1);
+      StepA: await Wait(cond_a);
       if (rg_user_config_do_step_b) {
         StepB: await this.do_step_b({
           go: b_go,
@@ -2136,7 +2051,7 @@ export class StepCtl {
           send_vld: b_send_vld,
         });
       }
-      StepC: await cond_c.wait(1);
+      StepC: await Wait(cond_c);
     }
   }
 
@@ -2147,7 +2062,7 @@ export class StepCtl {
     send_vld = Output(1),
   }) {
     cnt_clr.pulse();
-    Busy: await go.wait(1);
+    Busy: await Wait(go);
     send_vld.pulse();
   }
 }
@@ -2273,7 +2188,7 @@ endmodule
 **调用即平铺展开（决定）**：子状态机不生成模块，也没有 `start` / `done`。编译器把被调用方的方法体接在调用点上：它的状态并入调用方的状态寄存器，名字是 `<调用标签>_<被调用方的标签>`；它的端口换成调用方传进来的信号；第一个 `await` 之前的动作在进入它第一个状态的 move 上执行；`return` 或方法末尾直接接上调用点之后的代码，同属一段。效果与手写一个大状态机相同，EDA 工具看到的是一个状态机。
 
 - 调用必须带标签：它是被调用方状态名的前缀。同一个子状态机调用两次，状态复制两份（`READ_A_WAIT`、`READ_B_WAIT`）。
-- 被调用方方法体里的 `const` 线和 `Dff` 每个调用点一份，名字加小写前缀 `<调用标签>_`（例如 `scan_addr`）。用户函数调用照常按「函数加实参」共用一根线（§2.3）。
+- 被调用方方法体里的 `Wire` 组合线和 `Dff` 每个调用点一份，名字加小写前缀 `<调用标签>_`（例如 `scan_addr`）。用户函数调用照常按「函数加实参」共用一根线（§2.3）。
 - 实参是对象字面量，键是被调用方的端口名，每个端口都要连：
   - `Input` 接调用方的任意同宽信号表达式，也可以接调用方的 `let`（它的有效范围照常检查）。
   - `Output` 接调用方的同宽 `Output`；被调用方的 `pulse()` 就是调用方这个输出的一个写入点，多处写入照常合并（§6.1.1）。
@@ -2339,7 +2254,7 @@ export class DumpCheck {
   }) {
     let hits;
     while (true) {
-      IDLE: await check.wait(1);
+      IDLE: await Wait(check);
       Scan: hits = await this.dump_scan({
         cfg_base,
         cfg_step,
@@ -2370,16 +2285,16 @@ export class DumpCheck {
     const addr = Dff(32);
     const idx = Dff(7);
     const hits = Dff(7);
-    const idx_next = dump_pkg.inc7(idx.val);
-    const hits_next = (rd_data === cfg_pattern) ? dump_pkg.inc7(hits.val) : hits.val;
+    const idx_next = Wire(dump_pkg.inc7(idx.val));
+    const hits_next = Wire((rd_data === cfg_pattern) ? dump_pkg.inc7(hits.val) : hits.val);
     addr.set(cfg_base);                     // on the move into Issue
     idx.set(0);
     hits.set(0);
     do {
-      Issue:   await ALWAYS_1.wait(1);      // addr.val holds this word's address
+      Issue:   await Wait(ALWAYS_1);        // addr.val holds this word's address
       rd_req.pulse();
       rd_addr.pulse(addr.val);
-      WaitAck: await rd_ack.wait(1);
+      WaitAck: await Wait(rd_ack);
       addr.set(dump_pkg.add32(addr.val, cfg_step));
       idx.set(idx_next);
       hits.set(hits_next);
@@ -2581,8 +2496,9 @@ endmodule
 | `dump_scan` 里的 `const addr = Dff(32)` 等 | 每个调用点一份：`ff_scan_addr` / `scan_addr_val`，名字加调用标签前缀 |
 | 第一个 `await` 之前的三个 `set` | `action.leave.IDLE`：在离开 `IDLE`、进入扫描的那一拍执行 |
 | `return hits_next` 与 `hit_cnt.set(hits)` | `hits` 就是 `scan_hits_next`，与 `return` 同属离开 `SCAN_WAIT_ACK` 的那一段：`u_hit_cnt.next = scan_hits_next` |
-| `Issue: await ALWAYS_1.wait(1)` | 条件恒成立：`SCAN_ISSUE` 分支不写 `if`，下一拍就离开，让 `addr` 先装好 |
-| `(rd_data === cfg_pattern) ? ... : hits.val` | 组合线 `scan_hits_next`，SV 的 `?:` |
+| `Issue: await Wait(ALWAYS_1)` | 条件恒成立：`SCAN_ISSUE` 分支不写 `if`，下一拍就离开，让 `addr` 先装好 |
+| `const idx_next = Wire(dump_pkg.inc7(idx.val))` | `idx_next` 直接引用 `fn_inc7_0`，比较和写入共用这根线 |
+| `const hits_next = Wire((rd_data === cfg_pattern) ? ... : hits.val)` | 组合线 `scan_hits_next`，SV 的 `?:` |
 
 - 每次读多占一拍 `ISSUE`：64 个字约 `2 × 64` 拍加握手等待。要背靠背读，把地址加法前移到请求那一拍（`rd_addr.pulse(...)` 直接用加法结果），代价是加法器进入请求的组合路径。
 - `cfg_num` 为 0 时会读满 128 个字（7 位计数回绕），软件只写 1..64；需要硬件保护时在调用前加一个 `if (cfg_num === 0)` 分支。
@@ -2681,7 +2597,7 @@ export class DumpSvc {
     });
     let hits;
     while (true) {
-      IDLE: await check.wait(1);
+      IDLE: await Wait(check);
       Req: await req.push(cfg_pattern);
       Rsp: hits = await rsp.pop();
       hit_cnt.set(hits);
@@ -3073,7 +2989,7 @@ export class RegMgr {
     });
     let v;
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       Rd: v = await reg.call({ addr: 0x10, wdata: 0, we: 0 });
       status.set(v);
       Wr: await reg.call({ addr: 0x14, wdata: status.val, we: 1 });
@@ -3099,7 +3015,7 @@ export class RegMgr {
     bus_we.pulse(we);
     bus_addr.pulse(addr);
     bus_wdata.pulse(wdata);
-    Wait: await bus_ack.wait(1);
+    Wait: await Wait(bus_ack);
     return bus_rdata;
   }
 }
@@ -3123,7 +3039,7 @@ async reg_mgr_reg({
   while (true) {
     Idle: m = await req.pop();
     arg_addr.set(m.addr);  arg_wdata.set(m.wdata);  arg_we.set(m.we);
-    Load: await ALWAYS_1.wait(1);
+    Load: await Wait(ALWAYS_1);
     Run: r = await RegMgr.reg_access({ bus_req, ..., addr: arg_addr.val, wdata: arg_wdata.val, we: arg_we.val });
     result.set(r);
     Done: await rsp.push(result.val);
@@ -3439,7 +3355,7 @@ endmodule
 - 第二个参数绑定被调用方的端口，规则与 `Instance` 相同。没绑定的端口就是每次调用的参数，必须是 `Input`；`Output`、`Dff`、channel 和接口端口必须绑定。
 - `call({...})` 的键是全部参数，值是信号表达式，在 `L_REQ` 停留期间保持（§6.2），不能读只在一段内有效的 `let`。
 - 调用必须带标签；被调用方没有返回值时不能写 `r =`。所有调用点都不读结果时，`rsp` 退化成 token，服务进程也不生成 `result`。
-- 同一个 `Caller` 的调用点都在一个进程里，状态互斥，天然不会同时调用。`Promise.all` 里并发调用同一个 `Caller`，或两个进程共用一个 `Caller`，需要仲裁，这一版不支持（§10）。
+- 同一个 `Caller` 的调用点都在一个进程里，状态互斥，天然不会同时调用。两个进程共用一个 `Caller` 需要仲裁，这一版不支持（§10）。
 - 被调用方的端口名不能是 `req`、`rsp`、`result`，也不能以 `arg_` 开头：它们是服务进程的名字。
 - `reg` 只能在声明它的方法里调用；把它当参数传给子状态机，或转发成模块端口给外部调用，还没有实现（§10）。
 
@@ -3486,10 +3402,10 @@ async act_demo({
   active = Dff(1),
 }) {
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     cnt_clr.pulse();
     active.set(1);
-    Run:  await stop.wait(1);
+    Run:  await Wait(stop);
     active.set(0);
   }
 }
@@ -3589,7 +3505,7 @@ endmodule
 
 `active` 在进入 `RUN` 的那一拍写 1、离开 `RUN` 的那一拍写 0，所以它与 `state_val == RUN` 同步为高，但输出直接来自寄存器，没有状态译码的组合路径（原则 3）。
 
-同一目标被多个段驱动：一个状态机同一拍只有一个 move，各段天然互斥，生成 OR（1 位脉冲、DFF 的 `set`），或按 move 选值（多位输出和多位 DFF 数据，见下）。同一段内写同一目标两次，或 `Promise.all` 的两个分支写同一目标，编译期报错。
+同一目标被多个段驱动：一个状态机同一拍至多一个 move，各段天然互斥，生成 OR（1 位脉冲、DFF 的 `set`），或按 move 选值（多位输出和多位 DFF 数据，见下）。同一段内写同一目标两次，编译期报错。
 
 #### 6.1.1 多位输出：发送固定消息与转发消息
 
@@ -3612,10 +3528,10 @@ async msg_fwd({
   wr_data = Output(8),
 }) {
   while (true) {
-    IDLE: await (go & !full).wait(1);
+    IDLE: await Wait(go & !full);
     wr_en.pulse();
     wr_data.pulse(0xa5);                     // fixed header message
-    Fwd:  await (rx_vld & !full).wait(1);
+    Fwd:  await Wait(rx_vld & !full);
     wr_en.pulse();
     wr_data.pulse(rx_err ? 0xee : rx_msg);   // forward, or an error code
   }
@@ -3750,23 +3666,21 @@ leave S on x_rdy                    // 握手那一拍离开，执行 S 后面�
 - 字段名不能是 `vld` / `rdy`。接到 `Instance` 或子状态机上时，两边的消息必须同形：同样的字段名、顺序和位宽。
 - 接收方读不到的字段在 SV 里是悬空输入，`-Wall` 会报未使用，所以 `pop` 出来的每个字段都要被读到，否则编译期报错。
 
-不带 `await` 的 `const f = x.push(v)` 是 Future，交给 `Promise.all` 与别的 Future 一起等（§6.3，未实现）。
+### 6.3 多条件等待与并行握手的边界
 
-### 6.3 Promise.all：fork / join
+**决定：不引入通用 `Promise.all`。** `push` / `pop` 是握手等待，不返回可保存、传递或后台运行的 Future。`Escape` 中的任务由外层 `await Escape(...)` 等待，也不是后台任务。不要把子流程、接口方法或 `Caller` 调用当作并行分支。
 
-- 段内创建的 Future 不在创建的那一拍发起：它们在 join 状态里同时握手，各自需要独立的完成标志。Future 必须由紧接的那个 `await`（`Promise.all`）join，中间不能隔别的状态。
-- 每个分支一个完成标志 `fin`（§6.5 的标准 DFF）。记 join 离开的 move 为 `leave`：`fin.set = done | leave`，`fin.next = ~leave`；分支完成 = `done | fin.val`，完成后撤掉该分支的 `vld`：`vld = state_is_S & ~fin.val`。`done` 与 `leave` 同拍时清零。
-- join 状态的离开条件是所有分支完成的与。
-- **决定**：每个 Future 必须被 `await`（直接或经 `Promise.all`）。悬空的 Future 是编译期错误，因为它的完成没人接收，硬件里就是一个没人复位的标志。
+| 需要什么 | 当前写法 | 哪些信息会保留 |
+|---|---|---|
+| 任一条件成立就选一路 | `await Wait(a \| b)` 后接 `if (a)` | 只看离开这一拍；同拍按分支顺序选择 |
+| 两个电平同时为真 | `await Wait(a & b)` | 不记历史；适合保持到被消费的电平 |
+| 两个事件都发生过，顺序不限 | 在事件源或独立监视进程锁存完成标志，消费后明确清除 | 需要记住先到的一路；仅在 `Wait` 后写 `Dff` 来不及捕获早到的脉冲 |
+| 两次握手，协议允许固定顺序 | `await a.push(x); await b.push(y);` | 两个等待状态；A 完成后才启动 B |
+| 两路控制流必须各自推进 | 显式 `Instance`，用端口或 `Chan` 通信（§5.3） | 每个实例各有自己的控制状态 |
 
-以 §3.2 的例子，fifo_b 进入 `SEND_MSG` 后立即就绪、fifo_a 晚一拍就绪：
+例如 A 只在第 1 拍完成，B 只在第 2 拍完成：`a | b` 在第 1 拍就放行，`a & b` 两拍都不放行。对 ready/valid 协议，完成事件是 `vld & rdy`，不能把两路 `rdy` 相与当作两次握手均已完成。
 
-| 拍 | 状态 | cond_init | a_vld | a_rdy | a_done | b_vld | b_done | b_fin.val | 离开 SEND_MSG |
-|---|---|---|---|---|---|---|---|---|---|
-| t0 | IDLE | 1 | 0 | - | 0 | 0 | 0 | 0 | - |
-| t1 | SEND_MSG | - | 1 | 0 | 0 | 1 | 1 | 0 | 0 |
-| t2 | SEND_MSG | - | 1 | 1 | 1 | 0 | 0 | 1 | 1 |
-| t3 | MSG_SENT | - | 0 | - | 0 | 0 | 0 | 0 | - |
+**保留评估，未实现**：若真需要同一状态同时发起多路内建端口握手，只考虑固定端口集合、每路一次握手、全部完成后统一离开的专用操作。它可以用每路完成位防止重复传输，但不能给每路增加独立控制流。还须规定反压期间的数据稳定性、接收结果的保存、复位与 `Escape` 遇到部分完成时的行为。已经完成的传输不能回滚。在这些语义明确之前，`Promise.all` 和创建 Future 的写法都报编译错误。
 
 ### 6.4 输出时序
 
@@ -3774,7 +3688,7 @@ move 脉冲是 Mealy 输出：同拍的输入条件经组合逻辑到达输出�
 
 ### 6.5 标准 DFF 与主状态寄存器
 
-除主状态以外的时序元件都是同一个参考 DFF：作者声明的 `Dff(N)`、§6.3 的 `fin`。DFF 的接口固定为一组三个信号，方向以状态机为准：
+除主状态以外，作者用 `Dff(N)` 显式保存跨拍数据。DFF 的接口固定为一组三个信号，方向以状态机为准：
 
 ```js
 { set: Output(1), next: Output(N), val: Input(N) }
@@ -3814,9 +3728,9 @@ async reg_demo({
   mode = Dff(8, { external: true }),
 }) {
   while (true) {
-    IDLE:  await go.wait(1);
+    IDLE:  await Wait(go);
     mode.set(0x5a);
-    Check: await (mode.val === 0x5a).wait(1);
+    Check: await Wait(mode.val === 0x5a);
   }
 }
 ```
@@ -3917,7 +3831,7 @@ state.next = 目标状态
 2. 次态块只写去向（**决定**）：`always_comb : comb_state` 先写缺省值 `{state_move, state_next} = {1'b0, state_val};`，再 `unique case (state_val)`；每个分支 `if (条件) begin {state_move, state_next} = {1'b1, 常量}; end`。离开条件只写一次；只影响动作、不改变去向的分支不进次态块（§3.6）。控制信号是 packed struct `action`（类型 `<模块名>_action_t`，与状态类型、各部分的 struct `<模块名>_enter_t` / `_leave_t` / `_move_t` / `_border_t` 一起放在 `<模块名>_pkg` 里），由一条 `assign action = <模块名>_pkg::<模块名>_build_action(state_val, state_next, state_move);` 构造。`action` 只含有消费者的成员（**决定**）：有 move 的那一拍，`a.enter.T = (nxt == T)`，`a.leave.S = (cur == S)`，`a.move.A_to_B = (cur == A) & (nxt == B)`，`a.border.<名字> = (nxt == T) & ((cur == S0) | (cur == S1) | ...)`；没有动作用到的状态不出现在 `enter` / `leave` 里，没有成员的部分连同它的 struct 一起省略，所以没有悬空的位，不需要 `lint_off`。`<模块名>_build_action` 的参数也只留用到的：没有成员读 `cur` 时不传 `state_val`，没有成员读 `nxt` 时不传 `state_next`；函数头超过 100 列时每个参数一行；某个成员的赋值超过 100 列时在 `=` 后换行，不参与这一组的对齐；`assign action = ...` 超过 100 列时同样在 `=` 后换行。`exportAction` 时 `enter` / `leave` 对每个状态都有一位。同一个 `Escape` 的任务里的状态合成一组 `case` 标签，出错条件只判断一次（§3.7）。**每个 `if` / `else if` / `else` 分支都写 `begin` / `end`**，哪怕里面只有一条赋值（决定）；`case` 分支本身不加。没有任何动作、也不导出 `action` 时不生成 `action` 的类型和信号，此时没有 `exportState` 的话 `state_move` 也不生成。
 3. `state_val` 只出现在 `case`、`state_val == 常量` 和 `<模块名>_build_action` 的 `cur == 常量` 里；move 不再单独写成 `(state_val == S) & cond`。
 4. `state_val` 是 enum 类型，不做位选。
-5. 状态定义放在该状态机的 package `<模块名>_pkg` 里，类型名缺省是 `<模块名>_state_e`（`@Fsm({ stateType })` 可指定），成员每行一个：`typedef enum logic [W-1:0] { IDLE, SEND_MSG, MSG_SENT } fsm_drive_signal_state_e;`。成员名由状态标签转成大写下划线（`SendMsg` → `SEND_MSG`，§3.5），写了 `statePrefix` 时再加前缀（见下）。W = ⌈log2(状态数)⌉，至少 1。**缺省不写数值**，实际编码由综合器在识别出状态机后决定；`stateEncoding` 可以改成显式的二进制或 one-hot（见下）。enum 成员顺序按源码中状态出现的顺序，入口状态排第一（被调用方是隐式 `IDLE`，§5）。
+5. 状态定义放在该状态机的 package `<模块名>_pkg` 里，类型名缺省是 `<模块名>_state_e`（`@Fsm({ stateType })` 可指定），成员每行一个：`typedef enum logic [W-1:0] { IDLE, SEND_A, SEND_B } fsm_drive_signal_state_e;`。成员名由状态标签转成大写下划线（`SendA` → `SEND_A`，§3.5），写了 `statePrefix` 时再加前缀（见下）。W = ⌈log2(状态数)⌉，至少 1。**缺省不写数值**，实际编码由综合器在识别出状态机后决定；`stateEncoding` 可以改成显式的二进制或 one-hot（见下）。enum 成员顺序按源码中状态出现的顺序，入口状态排第一（被调用方是隐式 `IDLE`，§5）。
 
 不写数值时，仿真按 IEEE 1800 的规则取隐式值：第一个成员为 0，其后依次加 1。综合器重编码（例如改成 one-hot）只改变内部状态寄存器的位型，RTL 里的比较和赋值都写成 enum 成员名，不受影响。生成的 RTL 不得出现状态的数字字面量，也不得对 `state_val` 做算术或位选，否则重编码会改变行为（检查器之外由生成器保证）。
 
@@ -3958,11 +3872,11 @@ async phy_init({
   cal_req = Output(1),
 }) {
   while (true) {
-    Idle:  await start.wait(1);
+    Idle:  await Wait(start);
     cal_req.pulse();
-    Calib: await cal_done.wait(1);
+    Calib: await Wait(cal_done);
     ready.set(1);
-    Ready: await start.wait(0);
+    Ready: await Wait(!start);
     ready.set(0);
   }
 }
@@ -4099,10 +4013,10 @@ async phy_mon({
   cal_req = Output(1),
 }) {
   while (true) {
-    Idle:  await start.wait(1);
+    Idle:  await Wait(start);
     cal_req.pulse();
-    Calib: await cal_done.wait(1);
-    Ready: await start.wait(0);
+    Calib: await Wait(cal_done);
+    Ready: await Wait(!start);
   }
 }
 ```
@@ -4206,7 +4120,7 @@ endmodule
 
 ## 7. 生成 SV 的约定
 
-完整的对照示例在各节里：§2.1（运算与位选）、§2.3（用户函数）、§2.6（接口）、§3.2（顺序、push、join、`exportState`）、§3.6（嵌套循环与 `action.leave.S`）、§3.6.1（`break` 外层循环）、§3.7（`Escape` 出错出口与陷阱状态）、§3.7.1（软复位）、§3.7.2（多级错误逐级退出）、§4（分支与平铺展开的子状态机）、§5.2（带返回值的子状态机）、§5.3（例化与 channel）、§6.1（脉冲与 DFF 输出）、§6.5（`Dff(N)` 端口）、§7.1（文件头与业务注释）。其中完整模块都过了 Verilator 5.050 `--lint-only -Wall -Wno-DECLFILENAME`（实测）。本节只列它们共同遵守的约定。
+完整的对照示例在各节里：§2.1（运算与位选）、§2.3（用户函数）、§2.6（接口）、§3.2（多条件等待与优先选择）、§3.6（嵌套循环与 `action.leave.S`）、§3.6.1（`break` 外层循环）、§3.7（`Escape` 出错出口与陷阱状态）、§3.7.1（软复位）、§3.7.2（多级错误逐级退出）、§4（分支与平铺展开的子状态机）、§5.2（带返回值的子状态机）、§5.3（例化与 channel）、§6.1（脉冲与 DFF 输出）、§6.5（`Dff(N)` 端口）、§7.1（文件头与业务注释）。其中完整模块都过了 Verilator 5.050 `--lint-only -Wall -Wno-DECLFILENAME`（实测）。本节只列它们共同遵守的约定。
 
 | DSL | SV |
 |---|---|
@@ -4217,10 +4131,12 @@ endmodule
 | 解构参数里的端口 | 同名端口；`PushPort(N)` 展开为 `<name>_vld` 出 / `<name>_rdy` 入 / `<name>_data` 出，`PopPort(N)` 方向相反；`Dff(N)` 是输出口 `<name>`（由 `ff_<name>` 直接驱动）；`Dff(N, { external: true })` 展开为 `<name>_set` / `<name>_next` / `<name>_val`；接口 `new C(...)` 展开为 `<name>_<字段>` |
 | 端口参数里独占一行的 `//` 注释 | SV 端口表里同位置的分组标题；生成器另加 `// clock and reset`（§2.2） |
 | 条件之前的动作 | `action.leave.S`（`leave` 成员，只含被动作用到的状态，§3.6） |
-| 用户函数调用 | `fn_<函数名>_<序号> = pkg::fn(...)`，相同调用共用一根线（§2.3） |
+| `L: await Wait(cond)` | `comb_state` 里状态 `L` 的离开条件（§3.1） |
+| `const x = Wire(expr)` | 通常生成 `assign x = …`；多路选择可生成 `always_comb : comb_x`（§2.1） |
+| 用户函数调用（包括 `const x = Wire(pkg.fn(...))`） | `fn_<函数名>_<序号> = pkg::fn(...)`，相同调用共用一根线（§2.3） |
 | 时钟、复位 | 生成器加上 `clk` / `rst_n`（`negedge` 异步低有效） |
 | 主状态 | 本模块内的 `state_val` / `state_next`，一个 `always_comb` + 一个 `always_ff`（§6.5） |
-| 其他寄存器（`Dff`、`fin`） | 一个 `always_ff`，块名 `ff_<名字>`，按 §6.5 的模板展开；私有寄存器写到 `<名字>_val` |
+| 其他寄存器（`Dff`） | 一个 `always_ff`，块名 `ff_<名字>`，按 §6.5 的模板展开；私有寄存器写到 `<名字>_val` |
 | 子状态机调用 `L: await this.m({...})` | 被调用方的状态 `<L>_<STATE>`、私有寄存器与线 `<l>_<名字>` 并入本模块（§5） |
 | `Instance(this.m, {...})` | 实例 `u_<模块名>`（第二个起 `u_<模块名>_1`…），端口按对象字面量连接，接口和 channel 端口逐根展开（§5.3） |
 | `const c = Chan(N \| {...})` / push / pop 状态 | `logic c_vld, c_rdy;` 加每个消息字段一根 `c_<字段>`；`c_vld = state_val == S`（几个状态时取或），字段按状态取不同值时与 `vld` 一起在 `comb_<端口>` 的 `case (state_val)` 里（§6.2） |
@@ -4347,7 +4263,7 @@ endmodule
 - 文本原样搬运，不翻译。仓库的英文约束管的是生成器自己写的注释；作者用什么语言由作者决定，RTL 文件按 UTF-8 写出。
 - 解析器需要给出注释及其位置；`@babel/parser` 把注释挂在 AST 节点的 `leadingComments` 上（§8.2）。
 - **动作出处注释（决定）**：生成器给每条由动作驱动的语句（`assign`、`Dff` 的 `always_ff`）加一行 `// <DSL 动作>`，例如 `// last.set(we ? Cmd.WRITE : Cmd.READ)`，几处写入用 ` / ` 隔开，超过 100 列时在 ` /` 后面换行，每行都以 `// ` 开头。注释写在语句**上一行**，不写在行尾。
-- **长语句折行（决定）**：一条赋值或一个 `if (...)` 条件超过 100 列时只加换行，不改表达式：右边最外层是 `?:` 时，条件留在第一行，`? 值` 和 `: 值` 各占一行；否则按最外层的 `|` 拆，没有 `|` 时按最外层的 `&` 拆，每个后续行以运算符开头。后续行对齐到 `=` 下面，这样仍超过 100 列时改为比语句多缩进 4 格。最外层没有这三种运算符的表达式（例如 `a == (c ? x : y)`、函数调用）不拆，想缩短就在 DSL 里给它起一个 `const` 名字。嵌套很深的 `comb_state` 里，只剩状态名本身就超过 100 列的行保持原样。
+- **长语句折行（决定）**：一条赋值或一个 `if (...)` 条件超过 100 列时只加换行，不改表达式：右边最外层是 `?:` 时，条件留在第一行，`? 值` 和 `: 值` 各占一行；否则按最外层的 `|` 拆，没有 `|` 时按最外层的 `&` 拆，每个后续行以运算符开头。后续行对齐到 `=` 下面，这样仍超过 100 列时改为比语句多缩进 4 格。最外层没有这三种运算符的表达式（例如 `a == (c ? x : y)`、函数调用）不拆，想缩短就在 DSL 里用 `Wire` 给它起名。嵌套很深的 `comb_state` 里，只剩状态名本身就超过 100 列的行保持原样。
 
 DSL：
 
@@ -4369,10 +4285,10 @@ export class CounterCtl {
     active = Dff(1),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       cnt_clr.pulse();
       active.set(1);
-      Run:  await stop.wait(1);   // active stays high here
+      Run:  await Wait(stop);     // active stays high here
       active.set(0);
     }
   }
@@ -4490,7 +4406,7 @@ endmodule
 | `if (c)` | `c` 是对象，JS 里恒为真，只走进 then 分支，另一个分支的代码根本不执行 | 两个分支都要生成状态 |
 | `while (c)` | 恒为真，永不结束 | 一条回边 |
 | `await` | 只能得到「之后继续执行」，拿不到续体（continuation），不能回退、不能分叉 | 每个等待点的完整后继图 |
-| 段内的 JS 局部变量 | 只有一次执行的具体值 | 要么是常量，要么是寄存器 |
+| 段内的 JS 局部变量 | 只有一次执行的具体值 | 区分常量、持续驱动的组合线和寄存器 |
 
 不写编译器的替代方案：
 
@@ -4501,7 +4417,7 @@ endmodule
 
 ### 8.2 推荐：ES 源码 + `@babel/parser`，自写后端
 
-要保留原生写法，需要一个编译器，但**不需要写一个 tsc**。状态机用到的 class、装饰器、`async` / `await`、`if` / `while`、方法调用、`Promise.all`、标签、位运算和比较运算符都是 ECMAScript 语法；方向和位宽是参数默认值里的声明（§2.2），编译器用不到类型。
+要保留原生写法，需要一个编译器，但**不需要写一个 tsc**。状态机用到的 class、装饰器、`async` / `await`、`if` / `while`、方法调用、标签、位运算和比较运算符都是 ECMAScript 语法。当前编译器从解构参数的默认值读取端口方向、位宽和硬件类型（§2.2）；不求值，也不依赖 TypeScript 类型推导。
 
 | 阶段 | 来源 | 说明 |
 |---|---|---|
@@ -4513,7 +4429,7 @@ endmodule
 
 编译器只读源码，不执行用户代码，所以 §8.1 的问题都不存在：`if` 的两个分支、循环回边都在 AST 上；运算符也不受 ES 运行时语义约束（§2.1）。
 
-`FsmGroup`、`Fsm`、`Input`、`Dff`、`SvPackage`、`ALWAYS_0` / `ALWAYS_1` 等内建名通过 `import` 引入，检查器按 import 绑定识别它们，而不是按全局名，作者的同名局部变量不会被误认。import 路径见 §11。
+`FsmGroup`、`Fsm`、`Input`、`Wait`、`Wire`、`Dff`、`SvPackage`、`ALWAYS_0` / `ALWAYS_1` 等内建名通过 `import` 引入，检查器按 import 绑定识别它们，而不是按全局名，作者的同名局部变量不会被误认。import 路径见 §11。
 
 **解析器选型（决定，均为实测）**：
 
@@ -4536,7 +4452,7 @@ endmodule
 | TS 源码 → `Bun.Transpiler` 去类型 → ES 解析器 | 小型 ES 解析器 | 偏移：去掉 `interface` 后整行删除，后续行号上移（实测） | tsc 报错，见下 |
 | ES 源码 + `@babel/parser` | 508 KB | 准 | 由检查器定义 |
 
-tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查（tsc 5.9.3 实测）：信号是对象类型时，`a & !b` 报 TS2362 / TS2363，`v === 0xff` 报 TS2367；信号声明成 `number & { wait() }` 时，`(a & ~b).wait(1)` 报 TS2339，因为结果退化成 `number`。所以 DSL 源码不做 `@ts-check`，检查全部由 §8.3 的检查器负责；`dsl.d.ts` 只给编辑器补全用。
+tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查（tsc 5.9.3 实测）：信号是对象类型时，`a & !b` 报 TS2362 / TS2363，`v === 0xff` 报 TS2367；信号声明成 `number & { wait() }` 时，`Wait(a & ~b)` 报 TS2339，因为结果退化成 `number`。所以 DSL 源码不做 `@ts-check`，检查全部由 §8.3 的检查器负责；`dsl.d.ts` 只给编辑器补全用。
 
 代价与风险：
 
@@ -4562,16 +4478,16 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 | 标签：按所挂语句分为状态名 / 循环名 / 块名，挂在其他语句上报错；一条语句只能有一个标签；状态标签所在语句的形状；方法内唯一、合法 SV 标识符；三类名字不重名 | §3.5、§3.6 |
 | 循环：每个环至少经过一个 `await`；拒绝 `for`；`while (true)` 循环体里第一个 `await` 之前不得有循环 | §3.4、§3.6 |
 | 有结束与无结束：`@Fsm` 方法体只有一条 `while (true)`（之前只允许 `const` / `let` 声明和 `Instance(...)`），不得 `return`、不得 `break` 出 `while (true)`（后接陷阱状态除外）、不能走到方法末尾；`while (true)` 循环体第一个 `await` 之前没有动作 | §3.4 |
-| 出错出口：`Escape` 必须 `await`，两个参数；条件是一个具名的 1 位信号或其取反（复合条件先用 `const` 起名），不能是常量、不能读 `let`；任务是等待、push / pop、子状态机调用或另一个 `Escape`，不带 `await`；任务的每条路径都经过状态；出错出口上不能读任务的值；`Caller` 调用不能在 `Escape` 下面；不带标签的子状态机展开两次时状态重名；`try` / `catch` / `throw` 报错并提示改写 | §3.7 |
+| 出错出口：`Escape` 必须 `await`，两个参数；条件是一个具名的 1 位信号或其取反（复合条件先用 `Wire` 起名），不能是常量、不能读 `let`；任务是等待、push / pop、子状态机调用或另一个 `Escape`，不带 `await`；任务的每条路径都经过状态；出错出口上不能读任务的值；`Caller` 调用不能在 `Escape` 下面；不带标签的子状态机展开两次时状态重名；`try` / `catch` / `throw` 报错并提示改写 | §3.7 |
 | `@SvEnum`：必须给 `pkg`；成员是 `static` 整数、互不相同、放得进 `width`；同一 package 里 SV 成员名不重复；枚举值只能比较和 `?:`，写进枚举类型的位置必须是同一枚举的值 | §2.8 |
 | `stateValues`：列全全部状态、互不相同、放得进 W 位、与 `stateEncoding` 互斥 | §6.5 |
-| `await` 只出现在状态位置（`wait`、`push`、`pop`、async 调用）；条件是普通信号表达式 | §2.5 |
+| `await` 只出现在状态位置（`Wait`、`push`、`pop`、async 调用、`Escape`）；`Wait` 只收一个 1 位条件，必须被 `await` 或作为 `Escape` 的任务 | §2.5、§3.1 |
+| 具名组合逻辑只能声明为 `const x = Wire(expr)`；参数是单个信号表达式，不接受回调，不读 `let` | §2.4 |
 | `const` / `let`：`let` 只允许「声明不赋值、在带标签的调用或 `pop` 语句里赋值一次」；读在赋值之前、从不读、重新赋值都报错；`let` 的值只在来源结束的那一段可读 | §2.4 |
-| 未读的 `Input`、未用的组合 `const`、从未 `pulse` 的 `Output`、从未 `set` 的 `Dff`、方法体里从未读 `.val` 的 `Dff`：报错（否则生成的 SV 在 `-Wall` 下报未使用） | §2.2、§6.5 |
+| 未读的 `Input`、未用的 `Wire`、从未 `pulse` 的 `Output`、从未 `set` 的 `Dff`、方法体里从未读 `.val` 的 `Dff`：报错（否则生成的 SV 在 `-Wall` 下报未使用） | §2.2、§6.5 |
 | 同一段写同一目标两次、走不到的状态和动作、不经 `await` 的环、走到顶层方法末尾：报错 | §3.4、§3.6、§6.1 |
 | push / pop：目标是方向一致的 channel 端；被实例占用的端不能再收发；`push` 的数据不读 `let`；`pop` 的数据必须被读；`Chan` 只写在 `@Fsm` 顶部，两端恰好各有一个主人 | §5.3、§6.2 |
-| 悬空 Future | §6.3 |
-| 同一段或 `Promise.all` 的并行分支对同一目标多驱动 | §6.1 |
+| 拒绝将 `push` / `pop` 保存成 Future，拒绝 `Promise.all` | §6.3 |
 | 状态机核心只读输入和各 DFF 的 `val`，不读自己的输出（组合环） | §6.5 |
 | 子状态机调用：带标签；实参是对象字面量，端口连全、方向和位宽一致，被调用方的端口都用到；几个 `return` 给出同一个值、有值时每条路都 `return`；无递归；未被调用的子状态机（导出的组除外） | §5 |
 | `Instance`：只写在 `@Fsm` 顶部，目标是 `@Fsm` 方法；端口连全；`Output` 只被实例驱动，不再 `pulse()`；同组内无例化环 | §5.3 |
@@ -4588,12 +4504,12 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 | 初稿写法 | 问题 | 本文写法 |
 |---|---|---|
 | `msg_valid & !skip & (msg_val == const_var)` | `const_var` 应为 `const_val`；`==` 不收（§2.1）；常量可直接写字面量 | `msg_valid & !skip & (msg_val === 0xff)` |
-| `LogicStateHint("ReceivedMsg")` | 改用标签（§3.5）。hint 命名「从这一行起的状态」，标签命名「它所在的 `await` 的等待状态」；初稿放在 `await` 之后的 `ReceivedMsg` 指事件之后的状态，用标签时应写在下一个 `await` 上，或把这个等待状态改名为 `WaitMsg` | `WaitMsg: await next_cond.wait(1);` |
+| `LogicStateHint("ReceivedMsg")` | 改用标签（§3.5）。hint 命名「从这一行起的状态」，标签命名「它所在的 `await` 的等待状态」；初稿放在 `await` 之后的 `ReceivedMsg` 指事件之后的状态，用标签时应写在下一个 `await` 上，或把这个等待状态改名为 `WaitMsg` | `WaitMsg: await Wait(next_cond);` |
 | `LogicStateHint("StepB") do_step_b();` | 缺 `await`：子状态机调用是状态（§5） | `StepB: await this.do_step_b({...})` |
-| `interface { a: Input<...> }` | ES 无类型，位宽和方向要运行时可见 | 解构参数 `{ a = Input(1), ... }`（§2.2） |
+| `interface { a: Input<...> }` | `.mjs` 没有类型标注；编译器直接读端口声明的 AST | 解构参数 `{ a = Input(1), ... }`（§2.2） |
 | `async function fsm_drive_signal(ports)` | 普通函数分不清顶层和子状态机，也不能用装饰器 | `@FsmGroup` class 里的 `@Fsm` 方法（§2.2、§5） |
 | 顶层方法走完隐式回到入口 | 有结束和无结束不分，`return` 在顶层没有含义 | 顶层显式 `while (true)`，子状态机 `return` / 走到末尾（§3.4） |
-| `a_rdy = ports.fifo_a.push(...)` | 未声明；返回的是完成 Future，不是 rdy | `const a_done = fifo_a.push(...)` |
+| `a_rdy = ports.fifo_a.push(...)` | `push` 是一次握手等待，不是读取 `rdy` 或创建 Future | `await fifo_a.push(...)` |
 | `MsSended` | 命名 | `MsgSent` |
 | `ports.out_cond.keep(1)` | 初稿自己已否定 | DFF `set`（§6 原则 3） |
 | `Wire<N> = FixedArray<Bit, N>`（demo.ts） | 值类型，与信号模型矛盾；且是 TS | §2 的信号模型 |
@@ -4609,7 +4525,7 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 7. 用 Synopsys DC / Cadence Genus 实测 §2.3 / §3.2 / §3.6 / §3.6.1 / §3.7 / §3.7.1 / §3.7.2 / §4 / §5 / §6.1 / §6.5 / §7.1 的 SV（含 `action` struct 与直接导出的 `state_val_o`）能被识别为状态机，以及 VCS FSM 覆盖率能否提取（本机暂无这些工具）。
 8. 一个 `.mjs` 里是否允许多个 `@FsmGroup` class（§2.2 目前一个文件一个组；跨文件调用已由 §2.7 解决）。
 9. 出错放弃在途 `push` / `pop` 时，是否需要可选的「等握手完成再离开」模式，以满足不允许中途撤 `vld` / `rdy` 的协议（§3.7）。
-10. 同步硬复位：是否提供 `SyncReset()` 端口，语义为下一拍回到入口状态、不执行任何动作、所有模块内 `Dff`（含 `fin`）回到复位值、实例经 `srst` 一起复位。生成形式是次态块外层的 `if (force_reset) state_next = <入口>; else unique case …`。软复位用 §3.7.1 的写法即可，目前没有硬复位需求，暂不加。
+10. 同步硬复位：是否提供 `SyncReset()` 端口，语义为下一拍回到入口状态、不执行任何动作、所有模块内 `Dff` 回到复位值、实例经 `srst` 一起复位。生成形式是次态块外层的 `if (force_reset) state_next = <入口>; else unique case …`。软复位用 §3.7.1 的写法即可，目前没有硬复位需求，暂不加。
 11. 子集放宽：`switch` 是否等同多路分支（§11 的 MVP 不支持）。
 12. `Caller` 的扩展（§5.4）：并发调用与跨进程共用需要的仲裁器（`Arbiter`）；把 `reg` 当参数传给子状态机，或转发成 `PushPort` / `PopPort` 让模块外调用；参数在第一段就用到时省掉 `LOAD` 一拍。
 
@@ -4620,6 +4536,7 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 | 项 | 决定 |
 |---|---|
 | 命令 | `plugin fsm run`，与 `plugin wishbone run` 同为类型 A 插件；`--force` 全部重写，缺省增量写（[cli.md](../cli.md)） |
+| 编译失败 | 写入前先编译全部 `[fsm.<id>]`，包括 `--only` 未选中的源。未读输入、未使用的组合线等都是错误，退出码为 1，明确提示未写入 RTL。原有 `.sv` 可能已过期；修复后重新生成，再运行分析或仿真。`--force` 不绕过检查。 |
 | 输出 | `plugins_dir/fsm/<class 名>.sv`（一个 `@FsmGroup` 一个文件），没有共用的模板文件；按 [workspace/toml.md](../workspace/toml.md) 只写 `plugins_dir/<plugin-id>/`。这些文件是分析输入叶子，进分析 filelist |
 | DSL 入口 | `[fsm.<id>] mjs = "<相对工作区的 .mjs>"`，可选 `dir = "<相对工作区的目录>"`（只改这个源的输出目录，缺省 `[plugins.fsm] dir`）与 `split = true`：每个模块（连同它的 `<模块名>_pkg` 和 `_wrap`）写成 `<模块名>.sv`，文件头和组注释每个文件一份，组自己的 `@SvEnum` package 仍写在 `<file>.sv`（没有时不生成）；缺省一个组一个文件。所有输出文件名在工作区内不区分大小写唯一；两个源定义同名 class 报错 |
 | import 路径 | 内建名从 `.autowire/dsl/fsm/dsl.mjs` 导入，与 wishbone 一样由 `src/cli/pack.ts` 打包、每次 `plugin fsm run` 重新物化（自愈缓存）；`dsl.mjs` 只含空实现，另带 `dsl.d.ts` 给编辑器补全 |
@@ -4633,8 +4550,8 @@ tsc 不能在类型层面重载运算符，§2.1 的写法过不了类型检查�
 
 ```mermaid
 flowchart LR
-  P0["P0 骨架（已落地）<br/>解析、检查器（class / 参数 / 标签 / const-let）<br/>CFG：wait / if / while / break / continue<br/>次态块 + enum + pulse / Dff + 文件头"] --> P1["P1 交互（已落地，Promise.all 除外）<br/>push / pop 状态、多字段消息、Chan、Instance、Caller<br/>子状态机平铺展开、@FsmPort 接口、跨文件 import<br/>SvPackage、bits、?:"]
-  P1 --> P2["P2 异常与观测（已落地，Future / Promise.all 除外）<br/>Escape<br/>exportState / stateValues<br/>Future + Promise.all 未实现"]
+  P0["P0 骨架（已落地）<br/>解析、检查器（class / 参数 / 标签 / Wire / const-let）<br/>CFG：Wait / if / while / break / continue<br/>次态块 + enum + pulse / Dff + 文件头"] --> P1["P1 交互（已落地）<br/>push / pop 状态、多字段消息、Chan、Instance、Caller<br/>子状态机平铺展开、@FsmPort 接口、跨文件 import<br/>SvPackage、bits、?:"]
+  P1 --> P2["P2 异常与观测（已落地）<br/>Escape<br/>exportState / stateValues"]
   P2 --> P3["P3 优化<br/>寄存器复用、带缓存的 Chan<br/>§10 推迟项"]
 ```
 
@@ -4642,5 +4559,5 @@ flowchart LR
 
 - 本文对应章节的 DSL 示例作为测试输入，生成的 SV 与本文的 SV 比对；不一致时改生成器或同步改本文（文档规范）。
 - 生成的 SV 过 Verilator `--lint-only -Wall -Wno-DECLFILENAME`，没有 verilator 时跳过。
-- 从 P0 起每个示例补一个 Verilator 行为仿真，检查关键路径的拍数（例如 §6.3 的时序表）。
+- 从 P0 起每个示例补一个 Verilator 行为仿真，检查关键路径的拍数（例如 §3.3 的连续等待）。
 - `bun run lint` 干净；`test/lang-guard.test.ts` 对 CJK 的约束只管 TypeScript，生成器写出的 SV 注释用英文，作者的业务注释原样搬运（§7.1）。

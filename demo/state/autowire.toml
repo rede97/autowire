@@ -53,3 +53,7 @@ mjs = "fsm/escape_ctl.mjs"
 # §2.8 @SvEnum: an enum-typed command channel; cmd_pkg is emitted into CmdCtl.sv
 [fsm.cmd_ctl]
 mjs = "fsm/cmd_ctl.mjs"
+
+# §2.9 named bits, one-hot masks and a reusable flat bundle
+[fsm.reply_ctl]
+mjs = "fsm/reply_ctl.mjs"

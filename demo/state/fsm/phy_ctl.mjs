@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, Input, Output } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 @FsmGroup
 export class PhyCtl {
@@ -12,11 +12,11 @@ export class PhyCtl {
     cal_req = Output(1),
   }) {
     while (true) {
-      Idle:  await start.wait(1);
+      Idle:  await Wait(start);
       cal_req.pulse();
-      Calib: await cal_done.wait(1);
+      Calib: await Wait(cal_done);
       ready.set(1);
-      Ready: await start.wait(0);
+      Ready: await Wait(!start);
       ready.set(0);
     }
   }
@@ -30,10 +30,10 @@ export class PhyCtl {
     cal_req = Output(1),
   }) {
     while (true) {
-      Idle:  await start.wait(1);
+      Idle:  await Wait(start);
       cal_req.pulse();
-      Calib: await cal_done.wait(1);
-      Ready: await start.wait(0);
+      Calib: await Wait(cal_done);
+      Ready: await Wait(!start);
     }
   }
 }

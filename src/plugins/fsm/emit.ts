@@ -1034,7 +1034,7 @@ function emitFsm(f: Fsm): { part: PkgPart; mod: string[]; wrap: string[] } {
 			out.push(...wrapRhs(`  assign ${x.name.padEnd(w)} = `, svText(x.sv)));
 		out.push("");
 	}
-	// A Select const is one case on its selector (§2.1).
+	// Wire(Select(...)) is one case on its selector (§2.1).
 	for (const x of f.wires) {
 		const e = x.sv;
 		if (e.k !== "sel") continue;
@@ -1293,8 +1293,9 @@ export function emitGroup(
 		const parts = shared.filter((x) => x.pkg === p);
 		const claim = packageNames(p);
 		for (const t of enums) {
-			claim(t.name, `@SvEnum ${t.name}`);
-			for (const m of t.members.values()) claim(m.sv, `@SvEnum ${t.name}`);
+			const owner = `@SvEnum ${t.onehot ? t.cls : t.name}`;
+			if (!t.onehot) claim(t.name, owner);
+			for (const m of t.members.values()) claim(m.sv, owner);
 		}
 		for (const x of parts) for (const n of x.names) claim(n, x.from);
 		out.push(`package ${p};`);
@@ -1302,6 +1303,11 @@ export function emitGroup(
 			// Enums are separated by a blank line; the class doc comment leads each.
 			if (j > 0) out.push("");
 			out.push(...t.comment.map((l) => (l === "" ? "  //" : `  // ${l}`)));
+			if (t.onehot) {
+				for (const m of t.members.values())
+					out.push(`  localparam int unsigned ${m.sv} = ${m.value};`);
+				return;
+			}
 			const ms = [...t.members.values()];
 			out.push(`  typedef enum logic [${t.width - 1}:0] {`);
 			for (const [i, m] of ms.entries())

@@ -1,4 +1,4 @@
-import { ALWAYS_1, Dff, Fsm, FsmGroup, Input, Output, SvFunction, SvPackage } from "../.autowire/dsl/fsm/dsl.mjs";
+import { ALWAYS_1, Dff, Fsm, FsmGroup, Input, Output, SvFunction, SvPackage, Wait, Wire } from "../.autowire/dsl/fsm/dsl.mjs";
 
 export const dump_pkg = SvPackage("dump_pkg", {
   add32: SvFunction({ args: { a: 32, b: 32 }, ret: 32 }),
@@ -26,7 +26,7 @@ export class DumpCheck {
   }) {
     let hits;
     while (true) {
-      IDLE: await check.wait(1);
+      IDLE: await Wait(check);
       Scan: hits = await this.dump_scan({
         cfg_base,
         cfg_step,
@@ -57,16 +57,16 @@ export class DumpCheck {
     const addr = Dff(32);
     const idx = Dff(7);
     const hits = Dff(7);
-    const idx_next = dump_pkg.inc7(idx.val);
-    const hits_next = (rd_data === cfg_pattern) ? dump_pkg.inc7(hits.val) : hits.val;
+    const idx_next = Wire(dump_pkg.inc7(idx.val));
+    const hits_next = Wire((rd_data === cfg_pattern) ? dump_pkg.inc7(hits.val) : hits.val);
     addr.set(cfg_base);                     // on the move into Issue
     idx.set(0);
     hits.set(0);
     do {
-      Issue:   await ALWAYS_1.wait(1);      // addr.val holds this word's address
+      Issue:   await Wait(ALWAYS_1);        // addr.val holds this word's address
       rd_req.pulse();
       rd_addr.pulse(addr.val);
-      WaitAck: await rd_ack.wait(1);
+      WaitAck: await Wait(rd_ack);
       addr.set(dump_pkg.add32(addr.val, cfg_step));
       idx.set(idx_next);
       hits.set(hits_next);

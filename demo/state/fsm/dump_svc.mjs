@@ -1,4 +1,4 @@
-import { Chan, Dff, Fsm, FsmGroup, Input, Instance, Output, PopPort, PushPort } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Chan, Dff, Fsm, FsmGroup, Input, Instance, Output, PopPort, PushPort, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 import { DumpCheck } from "./dump_check.mjs";
 
 /** The dump scan of dump_check.mjs as a server process: the client and the
@@ -76,7 +76,7 @@ export class DumpSvc {
     });
     let hits;
     while (true) {
-      IDLE: await check.wait(1);
+      IDLE: await Wait(check);
       Req: await req.push(cfg_pattern);
       Rsp: hits = await rsp.pop();
       hit_cnt.set(hits);

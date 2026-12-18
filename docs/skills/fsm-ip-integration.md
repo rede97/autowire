@@ -47,11 +47,16 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 
 ## 4. 进程拆分与写法
 
+从 `.autowire/dsl/fsm/dsl.mjs` 按需具名导入 `Wait` 和 `Wire`。`Wait` 只接受一个 1 位条件：等低电平写 `await Wait(!busy)`，等多位状态码写 `await Wait(status === RdiState.ACTIVE)`。
+
+判断边界：A 等待期间，B 是否还要独立走过几个状态？需要就拆成两个实例；否则优先写一个 `@Fsm`。例如 `await Wait(done | err)` 后接 `if (err)`，同拍完成和出错时走错误分支。这里没有后台任务，也不会保留落选的事件。两路完成脉冲可能错拍时，不能改用 `done_a & done_b` 等待，须显式保存先到的事件。见 [状态机 DSL §6.3](../state/async-fsm.md#63-多条件等待与并行握手的边界)。
+
 - **主流程一台，常驻的监视 / 应答拆成小状态机**，之间只走端口和 channel。原来 `sm_drv` 里"一直在跑"的逻辑（对端请求记录、PM 应答、时钟握手）各自成为一个进程，主流程用 `push` 发请求、用 `Dff` 端口给许可（`sm2lm_allow_*`、`sm2pm_claim`）。
 - **可复用的步骤写成子状态机**：`ltsm_do`（发 LTSM 操作、等目标状态）、`entry_hs` / `exit_hs`（握手）。调用标签就是状态名前缀（`RESET_LTSM: await this.ltsm_do({...})` → `SM_RESET_LTSM_ISSUE`）。
 - **一组固定的写入写成同步方法**：不带 `async` 的组方法，作为语句调用（`this.revoke_grants({...});`），不增加状态。比一串 `.set(0)` 好读，生成的 RTL 不变。
 - **中止优先级用嵌套的 `Escape` 表达**：每一层是一个子状态机，上一层写 `await Escape(c, this.<下一层>({...}));`，紧跟的 `if (c) { ... }` 是这一层的处理流程。最外层是软件模式停放（`Escape(!rg_rdi_sm_hw_en, ...)`），然后是 LinkError（`Escape(fatal, ...)`），再里面是 Disabled / LinkReset（`Escape(abort, ...)`）。不要在每个状态里写一遍中止条件。
-- **复合的中止条件先起名**：`const abort = want_disable | want_link_reset;` 生成 `assign abort = ...`，`Escape` 只接受一个有名字的 1 位信号（或它的取反）。这个名字同时是波形里的线、`action.border.<名字>` 和握手门控线 `esc_<名字>`。
+- **具名组合逻辑写成 `const x = Wire(expr)`**。`const` 固定名字，不固定值；`Wire` 随输入持续变化，不锁存数据。直接传表达式，不传箭头函数。`if`、`Wait` 和动作里的内联表达式不用包 `Wire`。`let` 只接收握手或调用结果，不能驱动 `Wire` 或 `Wait`；要跨拍保存，先写进 `Dff`。
+- **复合的中止条件先起名**：`const abort = Wire(want_disable | want_link_reset);` 生成 `assign abort = ...`，`Escape` 只接受一个有名字的 1 位信号（或它的取反）。这个名字同时是波形里的线、`action.border.<名字>` 和握手门控线 `esc_<名字>`。
 - **从主流程里抽出来的子状态机端口会很多**（`rdi_sm` 的三层分别是 53 / 60 / 76 个）：调用处用简写 `{ a, b, c }`，按分组排成几行；子状态机里的状态标签保持原样，被 `Escape` 保护的调用可以不写标签，状态名不变。
 - **所有控制逻辑放在一个时钟上**（RDI 放在 `plclk_div`）。时钟变慢时，TB 的等待预算和计时器的计数要一起换算。
 
@@ -59,7 +64,7 @@ dtsim regr <group>    →  回归；-d <label> 另开目录，不覆盖别人正
 
 - **状态标签写成描述性的 UPPER_SNAKE**，按区域加前缀：`RESET_*`、`ACTIVE_*`、`RETRAIN_*`、`ABORT_*`、`LINK_ERROR_*`；子状态机内部用短而通用的标签（`ISSUE` / `WAIT_TARGET`、`SEND_REQ` / `WAIT_RSP`），展开后由调用标签区分。
 - **状态做的事写进名字**：`*_CLR_SBMSG`（清本轮 sideband 消息记录）比 `*_CLEAR_RECORDS` 更具体。
-- **局部名不要过度缩写**：`const` 会生成同名的线，波形里直接看到。`want_disable` / `want_link_reset` / `want_retrain` / `fatal_cause` / `exit_target` 好过 `want_dis` / `want_lr` / `rt_want` / `cause` / `tgt`；`Dff` 同理（`retrain_from_l1`、`resume_link_error`）。
+- **局部名不要过度缩写**：`Wire` 通常生成同名的线，波形里直接看到。例外是直接给 SV 函数调用起名时，相同函数、相同实参共用 `fn_<函数名>_<序号>`，不会为每个别名再接一根线。`want_disable` / `want_link_reset` / `want_retrain` / `fatal_cause` / `exit_target` 好过 `want_dis` / `want_lr` / `rt_want` / `cause` / `tgt`；`Dff` 同理（`retrain_from_l1`、`resume_link_error`）。
 - **端口按方向和对端命名**：`sm2lm_*`、`lm2sm_*`、`if2sm_*`、`rg_*`（regfile），与手写叶子的惯例一致。
 
 ## 6. 验证

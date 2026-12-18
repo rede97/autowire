@@ -1,4 +1,4 @@
-import { Fsm, FsmGroup, Input, Output } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 @FsmGroup
 export class LoopCtl {
@@ -17,15 +17,15 @@ export class LoopCtl {
     ack = Input(1),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       while (more) {
         req.pulse();
-        Fetch: await req_rdy.wait(1);
+        Fetch: await Wait(req_rdy);
         while (burst) {
-          Beat: await beat_vld.wait(1);
+          Beat: await Wait(beat_vld);
           beat_ack.pulse();
         }
-        Ack: await ack.wait(1);
+        Ack: await Wait(ack);
       }
     }
   }
@@ -46,16 +46,16 @@ export class LoopCtl {
     found = Output(1),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       Outer: while (row_more) {
-        Row: await row_rdy.wait(1);
+        Row: await Wait(row_rdy);
         while (col_more) {
-          Col: await col_rdy.wait(1);
+          Col: await Wait(col_rdy);
           if (hit) break Outer;   // found: stop the whole scan
         }
       }
       found.pulse();
-      Report: await ack.wait(1);
+      Report: await Wait(ack);
     }
   }
 }

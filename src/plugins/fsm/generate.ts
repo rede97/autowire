@@ -176,8 +176,22 @@ export async function compileFsm(
 		for (const m of g.methods)
 			if (m.sub && !shared.used.has(m.node))
 				src.fail(m.node.key, `sub-FSM ${m.name} is never called (§5)`);
+	// A Bundle or @FsmPort can bring in an enum without importing its name here.
+	const visible = new Set<string>();
+	const enumFiles = new Set<string>();
+	for (const t of unit.enums.values()) {
+		visible.add(t.pkg);
+		if (t.abs !== unit.abs) enumFiles.add(t.abs);
+	}
+	for (const f of fsms)
+		for (const p of f.ports) {
+			if ("msg" in p) {
+				for (const field of p.msg.fields)
+					if (field.enum && field.enum.abs !== unit.abs)
+						enumFiles.add(field.enum.abs);
+			} else if (p.enum && p.enum.abs !== unit.abs) enumFiles.add(p.enum.abs);
+		}
 	// @Fsm({ pkg }) names an @SvEnum package this file declares or imports.
-	const visible = new Set([...unit.enums.values()].map((t) => t.pkg));
 	for (const f of fsms) {
 		const p = f.options.pkg;
 		if (p && !visible.has(p.name))
@@ -200,13 +214,7 @@ export async function compileFsm(
 			emitGroup(input, src.file, g.file, inbound, split).files,
 		outbound: first.outbound,
 		instantiates: [...instantiates],
-		enumFiles: [
-			...new Set(
-				[...unit.enums.values()]
-					.filter((t) => t.abs !== unit.abs)
-					.map((t) => t.abs),
-			),
-		],
+		enumFiles: [...enumFiles],
 		packages: [...new Set(unit.ownEnums.map((t) => t.pkg))],
 	};
 }
@@ -216,11 +224,7 @@ export function fsmDslPath(root: string): string {
 	return join(root, ".autowire", "dsl", "fsm", "dsl.mjs");
 }
 
-export async function generateAll(
-	ws: WorkspaceConfig,
-	only: string | undefined,
-	force: boolean,
-): Promise<string[]> {
+async function planOutputs(ws: WorkspaceConfig, only: string | undefined) {
 	if (only && !ws.fsmSources.some((s) => s.id === only))
 		throw new Error(
 			`fsm: no [fsm.${only}] in autowire.toml (have: ${ws.fsmSources.map((s) => s.id).join(", ")})`,
@@ -286,6 +290,22 @@ export async function generateAll(
 				outputs.push({ path: join(dir, `${f.stem}.sv`), text: f.sv });
 		}
 	}
+	return outputs;
+}
+
+export async function generateAll(
+	ws: WorkspaceConfig,
+	only: string | undefined,
+	force: boolean,
+): Promise<string[]> {
+	// Only planning failures guarantee that no RTL has been written.
+	const outputs = await planOutputs(ws, only).catch((cause) => {
+		const detail = cause instanceof Error ? cause.message : String(cause);
+		throw new Error(
+			`${detail}\nfsm: compilation failed; no RTL outputs were written. Existing files may be stale.`,
+			{ cause },
+		);
+	});
 	for (const d of new Set(outputs.map((o) => dirname(o.path))))
 		await mkdir(d, { recursive: true });
 	const paths: string[] = [];

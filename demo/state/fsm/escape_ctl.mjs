@@ -1,4 +1,4 @@
-import { ALWAYS_0, Dff, Escape, Fsm, FsmGroup, Input, Output } from "../.autowire/dsl/fsm/dsl.mjs";
+import { ALWAYS_0, Dff, Escape, Fsm, FsmGroup, Input, Output, Wait, Wire } from "../.autowire/dsl/fsm/dsl.mjs";
 
 @FsmGroup
 export class EscapeCtl {
@@ -9,8 +9,8 @@ export class EscapeCtl {
     b_done = Input(1),
   }) {
     do {
-      Work0: await a_done.wait(1);
-      Work1: await b_done.wait(1);
+      Work0: await Wait(a_done);
+      Work1: await Wait(b_done);
     } while (more);
   }
 
@@ -26,7 +26,7 @@ export class EscapeCtl {
     await Escape(err, this.work({ more, a_done, b_done }));   // inner: recoverable error
     if (err) {                                // err still holds in the escape cycle
       clr.pulse();
-      Recovery: await rec_done.wait(1);       // recovered → back to the caller
+      Recovery: await Wait(rec_done);         // recovered → back to the caller
     }
   }
 
@@ -46,13 +46,13 @@ export class EscapeCtl {
     halt = Dff(1),
   }) {
     while (true) {
-      IDLE: await go.wait(1);                 // the first await is the reset state
+      IDLE: await Wait(go);                   // the first await is the reset state
       if (more) {
         // outer: fatal error, covers the work and the recovery
         await Escape(fatal, this.work_or_recover({ more, a_done, b_done, err, rec_done, clr }));
         if (fatal) {
           halt.set(1);
-          FATAL: await ALWAYS_0.wait(1);      // trap state: never leaves
+          FATAL: await Wait(ALWAYS_0);        // trap state: never leaves
         }
       }
     }
@@ -64,9 +64,9 @@ export class EscapeCtl {
     stop = Input(1),
     active = Dff(1),
   }) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     active.set(1);
-    Run:  await stop.wait(1);
+    Run:  await Wait(stop);
     active.set(0);
   }
 
@@ -87,7 +87,7 @@ export class EscapeCtl {
       if (force_reset) {
         active.set(0);                    // cleanup: the author decides what to clear
         clean_start.pulse();
-        RESET: await clean_done.wait(1);  // cleanup done → loop body end → IDLE
+        RESET: await Wait(clean_done);    // cleanup done → loop body end → IDLE
       }
     }
   }
@@ -112,22 +112,22 @@ export class EscapeCtl {
     c1_start = Output(1),
     c2_start = Output(1),
   }) {
-    const failed = e0 | e1 | e2;               // a compound condition gets a name first
+    const failed = Wire(e0 | e1 | e2);         // a compound condition gets a name first
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       if (more) {
         await Escape(failed, this.work({ more, a_done, b_done }));   // any level leaves the work
         if (failed) {
           if (e1 | e2) {                       // sampled in the escape cycle
             if (e2) {
               c2_start.pulse();
-              Clean2: await c2_done.wait(1);
+              Clean2: await Wait(c2_done);
             }
             c1_start.pulse();                  // level 2 done: fall through to level 1
-            Clean1: await c1_done.wait(1);
+            Clean1: await Wait(c1_done);
           }
           c0_start.pulse();                    // every path ends at level 0
-          Clean0: await c0_done.wait(1);       // loop body end → IDLE
+          Clean0: await Wait(c0_done);         // loop body end → IDLE
         }
       }
     }

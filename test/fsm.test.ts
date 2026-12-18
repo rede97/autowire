@@ -8,6 +8,8 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -95,7 +97,7 @@ test("plugin fsm run writes plugins_dir/fsm and is incremental", async () => {
 	try {
 		cpSync(join(demo, "autowire.toml"), join(ws, "autowire.toml"));
 		cpSync(join(demo, "fsm"), join(ws, "fsm"), { recursive: true });
-		const run = () =>
+		const run = (...args: string[]) =>
 			Bun.spawnSync({
 				cmd: [
 					"bun",
@@ -105,6 +107,7 @@ test("plugin fsm run writes plugins_dir/fsm and is incremental", async () => {
 					"run",
 					"--workspace",
 					ws,
+					...args,
 				],
 				stdout: "pipe",
 				stderr: "pipe",
@@ -116,10 +119,126 @@ test("plugin fsm run writes plugins_dir/fsm and is incremental", async () => {
 		expect(readFileSync(join(out, "CounterCtl.sv"), "utf8")).toBe(counter.sv);
 		readFileSync(join(ws, ".autowire/dsl/fsm/dsl.mjs"));
 		expect(run().stdout.toString()).toContain("fsm: outputs unchanged");
+
+		// A later source failing must also leave the earlier, changed source alone.
+		const file = join(ws, "fsm/counter_ctl.mjs");
+		const original = readFileSync(file, "utf8");
+		writeFileSync(file, original.replace("active.set(1)", "active.set(0)"));
+		const cmd = join(ws, "fsm/cmd_ctl.mjs");
+		const valid = readFileSync(cmd, "utf8");
+		const old = join(out, "CmdCtl.sv");
+		utimesSync(old, 1_600_000_000, 1_600_000_000);
+		const before = statSync(old).mtimeMs;
+		for (const [invalid, message, flags] of [
+			[
+				valid.replace(
+					"we = Input(1),",
+					"we = Input(1),\n    spare = Input(1),",
+				),
+				"input spare is never read",
+				[],
+			],
+			[
+				valid
+					.replace("import {", "import { Wire,")
+					.replace(
+						"while (true)",
+						"const spare = Wire(!we);\n    while (true)",
+					),
+				"const spare is never used",
+				["--force"],
+			],
+		] as const) {
+			writeFileSync(cmd, invalid);
+			const failed = run(...flags);
+			expect(failed.exitCode).toBe(1);
+			expect(failed.stderr.toString()).toContain(message);
+			expect(failed.stderr.toString()).toContain("no RTL outputs were written");
+			expect(readFileSync(join(out, "CounterCtl.sv"), "utf8")).toBe(counter.sv);
+			expect(statSync(old).mtimeMs).toBe(before);
+		}
+		writeFileSync(cmd, valid);
+		const reply = join(ws, "fsm/reply_ctl.mjs");
+		const source = readFileSync(reply, "utf8");
+		writeFileSync(
+			reply,
+			source
+				.replace("async respond({", "async respond({\n    spare = Input(1),")
+				.replace(
+					"this.respond({ sbmsg })",
+					"this.respond({ sbmsg, spare: sbmsg.go })",
+				),
+		);
+		const failed = run("--only", "counter_ctl", "--force");
+		expect(failed.exitCode).toBe(1);
+		expect(failed.stderr.toString()).toContain(
+			"spare of respond is never read",
+		);
+		expect(failed.stderr.toString()).toContain("no RTL outputs were written");
+		expect(readFileSync(join(out, "CounterCtl.sv"), "utf8")).toBe(counter.sv);
+		writeFileSync(reply, source);
+		expect(run().exitCode).toBe(0);
+		expect(readFileSync(join(out, "CounterCtl.sv"), "utf8")).not.toBe(
+			counter.sv,
+		);
 	} finally {
 		rmSync(ws, { recursive: true, force: true });
 	}
 }, 60_000);
+
+test("an enum carried only by a bundled channel still needs its SV package", () => {
+	const ws = mkdtempSync(join(tmpdir(), "aw-fsm-bundle-"));
+	try {
+		const dsl = 'from "./.autowire/dsl/fsm/dsl.mjs";';
+		writeFileSync(
+			join(ws, "autowire.toml"),
+			'[workspace]\nname = "design"\n[fsm.main]\nmjs = "main.mjs"\n',
+		);
+		writeFileSync(
+			join(ws, "types.mjs"),
+			`import { FsmGroup, Bundle, PopPort, SvEnum } ${dsl}
+@SvEnum({ pkg: "cmd_pkg" })
+class Op { static READ = 0; static WRITE = 1; }
+export const Bus = Bundle({ rx: PopPort({ op: Op }) });
+@FsmGroup
+export class Types {}`,
+		);
+		writeFileSync(
+			join(ws, "main.mjs"),
+			`import { FsmGroup, Fsm, Output } ${dsl}
+import { Bus } from "./types.mjs";
+@FsmGroup
+class Main {
+  @Fsm
+  async receive({
+    bus = Bus,
+    result = Output(1),
+  }) {
+    let r;
+    while (true) {
+      Read: r = await bus.rx.pop();
+      result.pulse(r.op);
+    }
+  }
+}`,
+		);
+		const failed = Bun.spawnSync([
+			"bun",
+			join(root, "index.ts"),
+			"plugin",
+			"fsm",
+			"run",
+			"--workspace",
+			ws,
+		]);
+		expect(failed.exitCode).toBe(1);
+		expect(failed.stderr.toString()).toContain(
+			"types.mjs, which is not an [fsm.<id>] source",
+		);
+	} finally {
+		rmSync(ws, { recursive: true, force: true });
+	}
+});
 
 test("[plugins.fsm] dir moves the fsm output into the RTL tree", () => {
 	const ws = mkdtempSync(join(tmpdir(), "aw-fsm-dir-"));
@@ -204,10 +323,10 @@ async keep_ctl({
   b = Output(1),
 }) {
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     b.pulse();
     while (true) {
-      Run: await go.wait(0);
+      Run: await Wait(!go);
       if (again) {
         a.pulse();
         continue;
@@ -230,9 +349,9 @@ async h({
   b = Dff(4),
 }) {
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     this.clr({ a, b });
-    RUN: await go.wait(0);
+    RUN: await Wait(!go);
     a.set(1);
   }
 }
@@ -263,12 +382,12 @@ async tint_ctl({
   ext = Dff(4, { external: true }),
 }) {
   while (true) {
-    IDLE: await (go | alt).wait(1);
+    IDLE: await Wait(go | alt);
     if (go) {
       ext.set(5);
       if (sel === 1) p.pulse();
     }
-    NEXT: await go.wait(0);
+    NEXT: await Wait(!go);
   }
 }`);
 	// comb_state has no inner if (go) / if (sel == 2'h1), no numbered _0/_1 edges, no === 1'b1.
@@ -299,10 +418,10 @@ async region_ctl({
     await Escape(abort, this.steps({ step, done }));
     if (abort) {
       if (flag) {
-        AB0: await abort.wait(0);
+        AB0: await Wait(!abort);
       } else {
         clr.pulse();
-        AB1: await abort.wait(0);
+        AB1: await Wait(!abort);
       }
     }
   }
@@ -311,9 +430,9 @@ async steps({
   step = Input(1),
   done = Input(1),
 }) {
-  S0: await step.wait(1);
-  S1: await step.wait(0);
-  S2: await done.wait(1);
+  S0: await Wait(step);
+  S1: await Wait(!step);
+  S2: await Wait(done);
 }`);
 	// The unlabeled guarded call keeps the callee's state names; the Escape condition
 	// is written once over S0, S1, S2.
@@ -338,7 +457,7 @@ async esc_hs({
   while (true) {
     await Escape(stop, this.xfer({ q, s, v }));
     if (stop) {
-      HALT: await stop.wait(0);
+      HALT: await Wait(!stop);
     }
   }
 }
@@ -371,10 +490,10 @@ async esc_one({
   while (true) {
     TAKE: r = await Escape(!en, Escape(stop, q.pop()));
     if (!en) {
-      OFF: await en.wait(1);
+      OFF: await Wait(en);
     } else if (stop) {
       seen.pulse();
-      HALT: await stop.wait(0);
+      HALT: await Wait(!stop);
     } else {
       v.set(r);
     }
@@ -413,11 +532,11 @@ async esc_wire({
   s = PushPort(8),
   v = Dff(8),
 }) {
-  const recover = err & go;
+  const recover = Wire(err & go);
   while (true) {
     await Escape(off, this.body({ err, recover, q, s, v }));
     if (off) {
-      HALT: await off.wait(0);
+      HALT: await Wait(!off);
     }
   }
 }
@@ -431,13 +550,13 @@ async body({
   let r;
   TAKE: r = await Escape(recover, q.pop());
   if (recover) {
-    CLR: await err.wait(0);
+    CLR: await Wait(!err);
   } else {
     v.set(r);
   }
   await Escape(err, this.send({ s, v }));
   if (err) {
-    CLR2: await err.wait(0);
+    CLR2: await Wait(!err);
   }
 }
 async send({
@@ -469,14 +588,14 @@ async land_ctl({
   clr = Output(1),
 }) {
   Round: while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     if (!skip) {
       await Escape(abort, this.work({ go, done }));
       if (!abort) continue Round;
       clr.pulse();
     }
     while (true) {
-      EXIT: await Escape(retry, done.wait(1));
+      EXIT: await Escape(retry, Wait(done));
       if (!retry) break;
       clr.pulse();
     }
@@ -486,8 +605,8 @@ async work({
   go = Input(1),
   done = Input(1),
 }) {
-  W0: await go.wait(1);
-  W1: await done.wait(1);
+  W0: await Wait(go);
+  W1: await Wait(done);
 }`);
 	expect(sv).toContain("logic esc_to_EXIT;");
 	expect(sv).toContain("assign clr = action.border.esc_to_EXIT;");
@@ -504,10 +623,10 @@ async sparse_ctl({
   mark = Output(1),
 }) {
   while (true) {
-    IDLE: await go.wait(1);
-    RUN: await done.wait(1);
+    IDLE: await Wait(go);
+    RUN: await Wait(done);
     mark.pulse();
-    FLUSH: await done.wait(0);
+    FLUSH: await Wait(!done);
   }
 }`);
 	expect(sv).toContain(
@@ -538,14 +657,16 @@ async wrap_ctl({
   cnt = Dff(16),
   req = PushPort({ address_of_the_request: 32, write_data_of_the_request: 32, select_of_request: 4 }),
 }) {
-  const any_of_the_long_conditions =
-    first_long_condition_name | second_long_condition_name | third_long_condition_name;
-  const all_of_the_long_conditions =
-    first_long_condition_name & second_long_condition_name & third_long_condition_name;
+  const any_of_the_long_conditions = Wire(
+    first_long_condition_name | second_long_condition_name | third_long_condition_name
+  );
+  const all_of_the_long_conditions = Wire(
+    first_long_condition_name & second_long_condition_name & third_long_condition_name
+  );
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     out.pulse(pick_the_first_value_here ? first_candidate_value_bus : second_candidate_value_bus);
-    WAIT_FOR_THE_VERY_LONG_NAMED_COMPLETION_EVENT_OF_THIS_STEP: await done.wait(1);
+    WAIT_FOR_THE_VERY_LONG_NAMED_COMPLETION_EVENT_OF_THIS_STEP: await Wait(done);
     cnt.set(pick_the_first_value_here ? first_candidate_value_bus : second_candidate_value_bus);
     SEND_A: await req.push({
       address_of_the_request: 1,
@@ -559,7 +680,7 @@ async wrap_ctl({
       select_of_request: 6,
     });
     if (any_of_the_long_conditions | all_of_the_long_conditions) {
-      HOLD: await done.wait(0);
+      HOLD: await Wait(!done);
     }
   }
 }`);
@@ -638,9 +759,9 @@ class G {
     go = Output(1),
     hit = Output(1),
   }) {
-    const peer = Select(code, { A: a, C: b }, 0);
+    const peer = Wire(Select(code, { A: a, C: b }, 0));
     while (true) {
-      IDLE: await a.wait(1);
+      IDLE: await Wait(a);
       if (peer) go.pulse(1);
       if (Select(n, { 1: a, 3: b }, ALWAYS_0)) hit.pulse(1);
     }
@@ -670,10 +791,10 @@ async chain_ctl({
   y = Input(4),
   o = Output(4),
 }) {
-  const pick = a ? x : b ? y : 0;
-  const one = a ? x : y;
+  const pick = Wire(a ? x : b ? y : 0);
+  const one = Wire(a ? x : y);
   while (true) {
-    IDLE: await a.wait(1);
+    IDLE: await Wait(a);
     o.pulse(pick | one);
   }
 }`);
@@ -694,7 +815,7 @@ test("@Fsm({ pkg }) puts the state enum and action struct into another file's @S
 	const dsl = 'from "../.autowire/dsl/fsm/dsl.mjs";';
 	const ctl = (
 		second: string,
-	) => `import { FsmGroup, Fsm, Input, Output } ${dsl}
+	) => `import { FsmGroup, Fsm, Input, Output, Wait } ${dsl}
 import { Op } from "./types.mjs";
 @FsmGroup
 export class Ctl {
@@ -704,9 +825,9 @@ export class Ctl {
     op = Output(Op),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       op.pulse(Op.B);
-      RUN: await go.wait(0);
+      RUN: await Wait(!go);
     }
   }
 ${second}
@@ -758,7 +879,7 @@ export class T {}
 		writeFileSync(
 			join(ws, "fsm/ctl.mjs"),
 			ctl(
-				'  @Fsm({ statePrefix: "E" })\n  async e({\n    go = Input(1),\n    op = Output(Op),\n  }) {\n    while (true) {\n      IDLE: await go.wait(1);\n      op.pulse(Op.A);\n      RUN: await go.wait(0);\n    }\n  }',
+				'  @Fsm({ statePrefix: "E" })\n  async e({\n    go = Input(1),\n    op = Output(Op),\n  }) {\n    while (true) {\n      IDLE: await Wait(go);\n      op.pulse(Op.A);\n      RUN: await Wait(!go);\n    }\n  }',
 			),
 		);
 		const parts = run();
@@ -786,7 +907,7 @@ export class T {}
 		writeFileSync(
 			join(ws, "fsm/ctl.mjs"),
 			ctl(
-				'  @Fsm({ pkg: "t_pkg", statePrefix: "C" })\n  async d({\n    go = Input(1),\n    op = Output(Op),\n  }) {\n    while (true) {\n      IDLE: await go.wait(1);\n      op.pulse(Op.A);\n      RUN: await go.wait(0);\n    }\n  }',
+				'  @Fsm({ pkg: "t_pkg", statePrefix: "C" })\n  async d({\n    go = Input(1),\n    op = Output(Op),\n  }) {\n    while (true) {\n      IDLE: await Wait(go);\n      op.pulse(Op.A);\n      RUN: await Wait(!go);\n    }\n  }',
 			),
 		);
 		const bad = run();

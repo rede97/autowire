@@ -9,7 +9,6 @@ import type {
 	Expression,
 	File,
 	Node,
-	VariableDeclaration,
 } from "@babel/types";
 import { intLit, widthLit } from "./expr.ts";
 import type {
@@ -20,7 +19,6 @@ import type {
 	HsPort,
 	Iface,
 	IfaceClass,
-	IfaceField,
 	MsgField,
 	MsgShape,
 	Port,
@@ -35,9 +33,12 @@ const BUILTINS: Record<string, true> = {
 	FsmGroup: true,
 	Fsm: true,
 	FsmPort: true,
+	Bundle: true,
 	Input: true,
 	Output: true,
 	Const: true,
+	Wire: true,
+	Wait: true,
 	Select: true,
 	Dff: true,
 	PushPort: true,
@@ -137,6 +138,8 @@ export async function parseUnit(
 export function parseSynthetic(src: Src, from: Unit): Unit {
 	const unit = emptyUnit(src, from.abs);
 	for (const b of Object.keys(BUILTINS)) unit.builtins.set(b, b);
+	for (const [k, v] of from.builtins)
+		if (!unit.builtins.has(k)) unit.builtins.set(k, v);
 	for (const [k, v] of from.packages) unit.packages.set(k, v);
 	for (const [k, v] of from.ifaces) unit.ifaces.set(k, v);
 	for (const [k, v] of from.enums) unit.enums.set(k, v);
@@ -144,6 +147,9 @@ export function parseSynthetic(src: Src, from: Unit): Unit {
 	fillUnit(unit, parseText(src));
 	return unit;
 }
+
+const TOP_CONST =
+	"top-level declarations are const x = Bundle({ ... }) or const x = SvPackage(...)";
 
 function fillUnit(unit: Unit, file: File) {
 	const src: Src = unit.src;
@@ -165,15 +171,33 @@ function fillUnit(unit: Unit, file: File) {
 				"export a declaration: export class ... / export const ...",
 			);
 		if (decl?.type === "VariableDeclaration") {
-			const [name, pkg] = svPackage(src, decl, unit.builtins);
-			unit.packages.set(name, pkg);
-			if (exported) unit.exports.set(name, pkg);
+			const [x, extra] = decl.declarations;
+			const init = x?.init;
+			if (
+				decl.kind !== "const" ||
+				extra ||
+				x?.id.type !== "Identifier" ||
+				init?.type !== "CallExpression" ||
+				init.callee.type !== "Identifier"
+			)
+				return src.fail(decl, TOP_CONST);
+			const name = x.id.name;
+			const kind = unit.builtins.get(init.callee.name);
+			if (kind === "Bundle") {
+				const c = ifaceClass(unit, init, name);
+				unit.ifaces.set(name, c);
+				if (exported) unit.exports.set(name, c);
+			} else if (kind === "SvPackage") {
+				const pkg = svPackage(src, init, unit.builtins);
+				unit.packages.set(name, pkg);
+				if (exported) unit.exports.set(name, pkg);
+			} else src.fail(init, TOP_CONST);
 			continue;
 		}
 		if (decl?.type !== "ClassDeclaration")
 			return src.fail(
 				stmt,
-				"the top level holds imports, SvPackage consts, @SvEnum / @FsmPort classes and one @FsmGroup class",
+				"the top level holds imports, Bundle / SvPackage consts, @SvEnum / @FsmPort classes and one @FsmGroup class",
 			);
 		const decos = decl.decorators ?? [];
 		const deco = decos[0]?.expression;
@@ -195,7 +219,7 @@ function fillUnit(unit: Unit, file: File) {
 		if (kind === "SvEnum") {
 			const t = svEnum(src, decl, deco, unit.abs, docComment(src, stmt));
 			for (const o of unit.ownEnums)
-				if (o.pkg === t.pkg && o.name === t.name)
+				if (o.pkg === t.pkg && !o.onehot && !t.onehot && o.name === t.name)
 					src.fail(decl, `${t.pkg}::${t.name} is declared twice`);
 				else if (o.pkg === t.pkg)
 					for (const m of t.members.values())
@@ -210,7 +234,7 @@ function fillUnit(unit: Unit, file: File) {
 			continue;
 		}
 		if (kind === "FsmPort") {
-			const c = ifaceClass(unit, decl);
+			const c = ifaceClass(unit, decl, decl.id.name);
 			unit.ifaces.set(c.name, c);
 			if (exported) unit.exports.set(c.name, c);
 			continue;
@@ -265,7 +289,7 @@ async function importDecl(
 		if (!x)
 			src.fail(
 				s,
-				`${stmt.source.value} exports no @FsmGroup, @FsmPort, @SvEnum or SvPackage named ${name}`,
+				`${stmt.source.value} exports no @FsmGroup, @FsmPort, Bundle, @SvEnum or SvPackage named ${name}`,
 			);
 		if ("fns" in x) unit.packages.set(local, x);
 		else if ("members" in x) unit.enums.set(local, x);
@@ -529,36 +553,30 @@ function methodPorts(
 		)
 			return src.fail(
 				p,
-				"each port is `name = Input(N)` / `Output(N)` / `Dff(N)` / `PushPort(N)` / `PopPort(N)` / `new Iface(...)`",
+				"each port is `name = Input(N)` / `Output(N)` / `Dff(N)` / `PushPort(N)` / `PopPort(N)` / `Bundle({...})` / a Bundle const / `new Iface(...)`",
 			);
 		const name = p.value.left.name;
 		checkSvId(src, p, name, "port");
 		if (reservedName(name))
 			src.fail(p, `port name ${name} is reserved by the generator`);
 		const init = p.value.right;
-		let made: Port[];
-		if (init.type === "NewExpression") {
-			const x = instantiate(unit, name, init, p);
-			params.set(name, x);
-			made = [...x.fields.values()];
-		} else {
-			const kind =
-				init.type === "CallExpression" && init.callee.type === "Identifier"
-					? unit.builtins.get(init.callee.name)
-					: undefined;
-			if (init.type !== "CallExpression" || !kind || !PORT_KINDS[kind])
-				return src.fail(
-					init,
-					"a port default is a port declaration: Input(N), Output(N), Dff(N), PushPort(N), PopPort(N) or new Iface(...)",
-				);
+		const start = ports.length;
+		const kind =
+			init.type === "CallExpression" && init.callee.type === "Identifier"
+				? unit.builtins.get(init.callee.name)
+				: undefined;
+		if (init.type === "CallExpression" && kind && PORT_KINDS[kind]) {
 			const [a0, a1] = init.arguments;
 			const port = portDecl(src, kind, name, a0, a1, p, (n) => tyOf(unit, n));
 			params.set(name, port);
-			made = [port];
+			ports.push(port);
+		} else {
+			const x = instantiate(unit, name, init, p, kind);
+			params.set(name, x);
+			for (const field of x.fields.values()) ports.push(field);
 		}
-		const first = made[0];
+		const first = ports[start];
 		if (first && group.length > 0) first.group = group;
-		ports.push(...made);
 	}
 	return { params, ports };
 }
@@ -585,15 +603,36 @@ function portDecl(
 	}
 	const ty = tyOfArg(a0);
 	if (kind === "Dff") return dffDecl(src, name, node, ty, opts, true);
+	if (kind === "Input") {
+		let fields: Map<string, number> | undefined;
+		if (opts) {
+			const p =
+				opts.type === "ObjectExpression" && opts.properties.length === 1
+					? opts.properties[0]
+					: undefined;
+			if (
+				p?.type !== "ObjectProperty" ||
+				p.computed ||
+				p.key.type !== "Identifier" ||
+				p.key.name !== "fields"
+			)
+				return src.fail(
+					opts,
+					"Input options are { fields: { name: bit, ... } }",
+				);
+			fields = bitFields(src, p.value, ty);
+		}
+		return { k: "input", ...ty, fields, name, node, used: false };
+	}
 	if (opts) src.fail(opts, `${kind}(N) takes one width`);
-	if (kind === "Input") return { k: "input", ...ty, name, node, used: false };
 	return { k: "output", ...ty, name, node, sites: [] };
 }
 
 /** A width literal, or an @SvEnum class name: its width and type (§2.8). */
 export function tyOf(unit: Unit, n: Node | undefined): Ty {
 	const t = n?.type === "Identifier" ? unit.enums.get(n.name) : undefined;
-	return t ? { width: t.width, enum: t } : { width: widthLit(unit.src, n) };
+	if (!t) return { width: widthLit(unit.src, n) };
+	return t.onehot ? { width: t.width } : { width: t.width, enum: t };
 }
 
 /** `N` (one data field) or `{ addr: 8, we: 1 }` (named fields; `{}` is a token) (§6.2). */
@@ -633,18 +672,67 @@ export function hsPort(
 	return { k, name, msg, place, node, sites: [], reads: new Set() };
 }
 
-/** `@FsmPort` class: constructor fields `this.f = Kind(...)` and plain methods (§2.6). */
-function ifaceClass(unit: Unit, decl: ClassDeclaration): IfaceClass {
+function addField(
+	c: IfaceClass,
+	key: Node & { type: "Identifier" },
+	value: Node,
+) {
+	const src: Src = c.unit.src;
+	const kind =
+		value.type === "CallExpression" && value.callee.type === "Identifier"
+			? c.unit.builtins.get(value.callee.name)
+			: undefined;
+	if (value.type !== "CallExpression" || !kind || !PORT_KINDS[kind])
+		return src.fail(
+			value,
+			`${c.k === "bundle" ? "Bundle" : "@FsmPort"} fields must be Input, Output, Dff, PushPort or PopPort declarations`,
+		);
+	if (!value.arguments.length || value.arguments.length > 2)
+		src.fail(
+			value,
+			`${kind} takes a width or type and at most one options object`,
+		);
+	checkSvId(src, key, key.name, "field");
+	if (c.fields.has(key.name))
+		src.fail(key, `field ${key.name} is declared twice`);
+	c.fields.set(key.name, { kind, args: value.arguments });
+}
+
+/** `Bundle({ f: Kind(...) })` or an @FsmPort class with `this.f = Kind(...)`. */
+function ifaceClass(
+	unit: Unit,
+	decl: ClassDeclaration | (Node & { type: "CallExpression" }),
+	name: string,
+): IfaceClass {
 	const src: Src = unit.src;
-	const name = decl.id?.name ?? "";
 	const c: IfaceClass = {
+		k: decl.type === "CallExpression" ? "bundle" : "class",
 		name,
 		unit,
-		node: decl,
 		params: [],
-		fields: [],
+		fields: new Map(),
 		methods: new Map(),
 	};
+	if (decl.type === "CallExpression") {
+		const table = decl.arguments[0];
+		if (decl.arguments.length !== 1 || table?.type !== "ObjectExpression")
+			return src.fail(
+				decl,
+				"Bundle takes one object: Bundle({ name: Input(N), ... })",
+			);
+		if (!table.properties.length)
+			src.fail(table, "Bundle needs at least one field");
+		for (const p of table.properties) {
+			if (
+				p.type !== "ObjectProperty" ||
+				p.key.type !== "Identifier" ||
+				p.computed
+			)
+				return src.fail(p, "each Bundle field is name: port declaration");
+			addField(c, p.key, p.value);
+		}
+		return c;
+	}
 	for (const m of decl.body.body) {
 		if (
 			m.type !== "ClassMethod" ||
@@ -671,78 +759,109 @@ function ifaceClass(unit: Unit, decl: ClassDeclaration): IfaceClass {
 		c.params = ids;
 		for (const s of m.body.body) {
 			const e = s.type === "ExpressionStatement" ? s.expression : undefined;
-			const r = e?.type === "AssignmentExpression" ? e.right : undefined;
-			const kind =
-				r?.type === "CallExpression" && r.callee.type === "Identifier"
-					? unit.builtins.get(r.callee.name)
-					: undefined;
 			if (
 				e?.type !== "AssignmentExpression" ||
 				e.operator !== "=" ||
 				e.left.type !== "MemberExpression" ||
 				e.left.object.type !== "ThisExpression" ||
-				e.left.property.type !== "Identifier" ||
-				r?.type !== "CallExpression" ||
-				!kind ||
-				!PORT_KINDS[kind]
+				e.left.property.type !== "Identifier"
 			)
 				return src.fail(
 					s,
 					"the constructor declares fields only: this.f = Input(N) / Output(N) / Dff(N) / PushPort(N) / PopPort(N)",
 				);
-			const f = e.left.property.name;
-			checkSvId(src, e.left.property, f, "field");
-			if (c.fields.some((x) => x.name === f))
-				src.fail(e.left, `field ${f} is declared twice`);
-			c.fields.push({ name: f, kind, args: r.arguments, node: s });
+			addField(c, e.left.property, e.right);
 		}
 	}
-	if (c.fields.length === 0)
+	if (c.fields.size === 0)
 		src.fail(decl, "an @FsmPort class declares its fields in the constructor");
 	return c;
 }
 
-/** `name = new C(8, ...)`: fields become ports <name>_<field>. */
+/** `new C(8, ...)`, `Bundle({...})` or a Bundle const: fresh ports <name>_<field>. */
 function instantiate(
 	unit: Unit,
 	name: string,
-	e: Node & { type: "NewExpression" },
+	e: Expression,
 	node: Node,
+	kind: string | undefined,
 ): Iface {
 	const src: Src = unit.src;
-	const cls =
-		e.callee.type === "Identifier" ? unit.ifaces.get(e.callee.name) : undefined;
-	if (!cls) return src.fail(e.callee, "new takes an @FsmPort class");
-	if (e.arguments.length !== cls.params.length)
-		src.fail(e, `${cls.name} takes ${cls.params.length} argument(s)`);
-	const args = e.arguments.map((a) => intLit(src, a, "an interface argument"));
-	const env = new Map(cls.params.map((p, i) => [p, args[i] ?? 0n]));
-	const fields = new Map<string, Port>();
-	for (const f of cls.fields)
-		fields.set(f.name, fieldPort(cls, f, env, `${name}_${f.name}`, node));
-	return { k: "iface", name, cls, args, fields, node };
-}
-
-function fieldPort(
-	cls: IfaceClass,
-	f: IfaceField,
-	env: Map<string, bigint>,
-	name: string,
-	node: Node,
-): Port {
-	const src: Src = cls.unit.src;
-	const [w, opts] = f.args;
+	let cls: IfaceClass | undefined;
+	let args: bigint[] = [];
+	if (e.type === "NewExpression") {
+		if (e.callee.type === "Identifier") cls = unit.ifaces.get(e.callee.name);
+		if (cls?.k !== "class")
+			return src.fail(e.callee, "new takes an @FsmPort class");
+		if (e.arguments.length !== cls.params.length)
+			src.fail(e, `${cls.name} takes ${cls.params.length} argument(s)`);
+		args = e.arguments.map((a) => intLit(src, a, "an interface argument"));
+	} else if (e.type === "Identifier") {
+		cls = unit.ifaces.get(e.name);
+		if (cls?.k !== "bundle")
+			return src.fail(
+				e,
+				`${e.name} is not a Bundle const; use new for an @FsmPort class`,
+			);
+	} else if (e.type === "CallExpression" && kind === "Bundle") {
+		cls = ifaceClass(unit, e, name);
+	} else {
+		return src.fail(
+			e,
+			"a port default is a port declaration: Input(N), Output(N), Dff(N), PushPort(N), PopPort(N), Bundle({...}), a Bundle const or new Iface(...)",
+		);
+	}
+	const owner = cls.unit;
+	const env = args.length
+		? new Map(cls.params.map((p, i) => [p, args[i]]))
+		: undefined;
 	const tyOfArg = (n: Node | undefined): Ty => {
-		const v = n?.type === "Identifier" ? env.get(n.name) : undefined;
-		if (v === undefined) return tyOf(cls.unit, n);
+		const v = n?.type === "Identifier" ? env?.get(n.name) : undefined;
+		if (v === undefined) return tyOf(owner, n);
 		const width = Number(v);
 		if (width < 1 || width > 4096) src.fail(n, "width must be 1..4096");
 		return { width };
 	};
-	return portDecl(src, f.kind, name, w, opts, node, tyOfArg);
+	const fields = new Map<string, Port>();
+	for (const [key, f] of cls.fields) {
+		const flat = `${name}_${key}`;
+		if (reservedName(flat))
+			src.fail(node, `port name ${flat} is reserved by the generator`);
+		const [w, opts] = f.args;
+		fields.set(key, portDecl(owner.src, f.kind, flat, w, opts, node, tyOfArg));
+	}
+	return { k: "iface", name, cls, args, fields, node };
 }
 
-/** Dff(N, { reset?, external? }) as a port (`param`) or in the method body. */
+function bitFields(src: Src, node: Node, ty: Ty): Map<string, number> {
+	if (ty.enum) src.fail(node, "fields require a plain vector, not an enum");
+	if (node.type !== "ObjectExpression" || !node.properties.length)
+		return src.fail(
+			node,
+			"fields must be a nonempty { name: bit, ... } object",
+		);
+	const fields = new Map<string, number>();
+	const used = new Set<number>();
+	for (const p of node.properties) {
+		if (
+			p.type !== "ObjectProperty" ||
+			p.computed ||
+			p.key.type !== "Identifier"
+		)
+			return src.fail(p, "each bit field is name: bit");
+		const name = p.key.name;
+		if (fields.has(name)) src.fail(p, `bit field ${name} is declared twice`);
+		const bit = Number(intLit(src, p.value, "bit index"));
+		if (bit >= ty.width)
+			src.fail(p, `bit field ${name} is out of range for ${ty.width} bits`);
+		if (used.has(bit)) src.fail(p, `bit ${bit} is already named`);
+		fields.set(name, bit);
+		used.add(bit);
+	}
+	return fields;
+}
+
+/** Dff(N, { reset?, external?, fields? }) as a port (`param`) or in the method body. */
 export function dffDecl(
 	src: Src,
 	name: string,
@@ -755,15 +874,19 @@ export function dffDecl(
 	let reset = 0n;
 	let external = false;
 	let resetNode: Node | undefined;
+	let fields: Map<string, number> | undefined;
 	if (opts) {
 		if (opts.type !== "ObjectExpression")
-			src.fail(opts, "Dff options are an object: { reset: v, external: true }");
+			src.fail(opts, "Dff options are an object: { reset, external, fields }");
 		for (const p of opts.properties) {
 			const key =
 				p.type === "ObjectProperty" && p.key.type === "Identifier"
 					? p.key.name
 					: "";
-			if (key === "reset" && p.type === "ObjectProperty") {
+			if (key === "fields" && p.type === "ObjectProperty" && !p.computed) {
+				if (fields) src.fail(p, "fields is declared twice");
+				fields = bitFields(src, p.value, ty);
+			} else if (key === "reset" && p.type === "ObjectProperty") {
 				const v = p.value;
 				if (ty.enum) {
 					const m =
@@ -801,6 +924,7 @@ export function dffDecl(
 		k: "dff",
 		name,
 		...ty,
+		fields,
 		reset,
 		place: external ? "external" : param ? "port" : "body",
 		node,
@@ -812,25 +936,11 @@ export function dffDecl(
 /** `const pkg = SvPackage("pkg", { fn: SvFunction({ args: { a: 8 }, ret: 1 }) })` (§2.3). */
 function svPackage(
 	src: Src,
-	d: VariableDeclaration,
+	init: Node & { type: "CallExpression" },
 	builtins: Map<string, string>,
-): [string, SvPkg] {
+): SvPkg {
 	const shape =
 		'const x = SvPackage("pkg", { fn: SvFunction({ args: { a: 8 }, ret: 1 }) })';
-	const [x, extra] = d.declarations;
-	const init = x?.init;
-	if (
-		d.kind !== "const" ||
-		extra ||
-		x?.id.type !== "Identifier" ||
-		init?.type !== "CallExpression" ||
-		init.callee.type !== "Identifier" ||
-		builtins.get(init.callee.name) !== "SvPackage"
-	)
-		return src.fail(
-			d,
-			`top-level declarations are user SV packages only: ${shape}`,
-		);
 	const [name, table] = init.arguments;
 	if (
 		name?.type !== "StringLiteral" ||
@@ -880,10 +990,10 @@ function svPackage(
 			return src.fail(sig, "SvFunction needs args and ret");
 		fns.set(p.key.name, { args, ret });
 	}
-	return [x.id.name, { name: name.value, fns }];
+	return { name: name.value, fns };
 }
 
-/** `@SvEnum({ pkg, name?, width?, prefix? }) class C { static M = 0; ... }` (§2.8). */
+/** `@SvEnum({ pkg, name?, width?, prefix?, onehot? }) class C { static M = 0; ... }` (§2.8). */
 function svEnum(
 	src: Src,
 	decl: ClassDeclaration,
@@ -901,19 +1011,28 @@ function svEnum(
 	if (opts?.type !== "ObjectExpression")
 		return src.fail(deco ?? decl, `@SvEnum takes one options object: ${shape}`);
 	let pkg = "";
-	let name = `${upperSnake(cls).toLowerCase()}_e`;
+	let name: string | undefined;
 	let prefix = upperSnake(cls);
 	let width: number | undefined;
+	let onehot = false;
+	const options = new Set<string>();
 	for (const p of opts.properties) {
-		const key =
-			p.type === "ObjectProperty" && p.key.type === "Identifier"
-				? p.key.name
-				: "";
-		if (p.type !== "ObjectProperty")
-			return src.fail(p, "@SvEnum options: pkg, name, width, prefix");
+		if (
+			p.type !== "ObjectProperty" ||
+			p.computed ||
+			p.key.type !== "Identifier"
+		)
+			return src.fail(p, "@SvEnum options: pkg, name, width, prefix, onehot");
+		const key = p.key.name;
+		if (options.has(key)) src.fail(p, `@SvEnum lists ${key} twice`);
+		options.add(key);
 		const v = p.value;
 		if (key === "width") width = widthLit(src, v);
-		else if (key === "pkg" || key === "name" || key === "prefix") {
+		else if (key === "onehot") {
+			if (v.type !== "BooleanLiteral")
+				return src.fail(v, "@SvEnum onehot: true | false");
+			onehot = v.value;
+		} else if (key === "pkg" || key === "name" || key === "prefix") {
 			if (v.type !== "StringLiteral")
 				return src.fail(v, `@SvEnum ${key} is a string`);
 			if (key !== "prefix" || v.value !== "")
@@ -924,8 +1043,11 @@ function svEnum(
 		} else src.fail(p, `unknown @SvEnum option ${key}`);
 	}
 	if (!pkg) src.fail(opts, `@SvEnum names its SV package: ${shape}`);
+	if (onehot && name !== undefined)
+		src.fail(opts, "@SvEnum onehot: true emits no typedef; drop name");
 	const members = new Map<string, { sv: string; value: bigint }>();
 	const seen = new Map<bigint, string>();
+	let max = 0n;
 	for (const m of decl.body.body) {
 		if (
 			m.type !== "ClassProperty" ||
@@ -938,7 +1060,14 @@ function svEnum(
 				`an @SvEnum class holds static members only: ${shape}`,
 			);
 		const key = m.key.name;
+		if (members.has(key)) src.fail(m.key, `${cls}.${key} is declared twice`);
 		const value = intLit(src, m.value ?? m, `${cls}.${key}`);
+		if (onehot && value >= (width ?? 4096))
+			src.fail(
+				m.value,
+				`${cls}.${key} bit index ${value} is out of range for ${width ?? 4096} bits`,
+			);
+		if (value > max) max = value;
 		const other = seen.get(value);
 		if (other)
 			src.fail(m, `${cls}.${other} and ${cls}.${key} are both ${value}`);
@@ -949,11 +1078,7 @@ function svEnum(
 	}
 	if (members.size === 0)
 		src.fail(decl, `an @SvEnum class needs members: ${shape}`);
-	const max = [...members.values()].reduce(
-		(a, b) => (b.value > a ? b.value : a),
-		0n,
-	);
-	const need = Math.max(1, max.toString(2).length);
+	const need = onehot ? Number(max) + 1 : max.toString(2).length;
 	if (width !== undefined && width < need)
 		src.fail(
 			opts,
@@ -961,9 +1086,10 @@ function svEnum(
 		);
 	return {
 		cls,
-		name,
+		name: name ?? `${upperSnake(cls).toLowerCase()}_e`,
 		pkg,
 		width: width ?? need,
+		onehot,
 		members,
 		comment,
 		node: decl,

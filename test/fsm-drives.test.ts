@@ -20,9 +20,9 @@ class C {
     named = Output(Err),
     inline_v = Output(2),
   }) {
-    const cause = Select(1, { sb: Err.SB, tr: Err.TRAIN }, Err.LOCAL);
+    const cause = Wire(Select(1, { sb: Err.SB, tr: Err.TRAIN }, Err.LOCAL));
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       named.pulse(cause);
       inline_v.pulse(Select(ALWAYS_1, { sb: Const(2, 1), tr: 2 }, 0));
     }
@@ -113,12 +113,12 @@ class C {
     named = Output(2),
     inline_value = Output(2),
   }) {
-    const choice = Select(1, { a: Const(2, 1), b: 2 }, 0);
+    const choice = Wire(Select(1, { a: Const(2, 1), b: 2 }, 0));
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       named.pulse(choice);
       inline_value.pulse(Select(1, { a: 1, b: 2 }, 0));
-      HOLD: await go.wait(0);
+      HOLD: await Wait(!go);
     }
   }
 }`);

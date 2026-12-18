@@ -3,10 +3,13 @@
 // on signals their meaning (§2.1), which TypeScript cannot express.
 
 export interface Signal {
-	/** State: wait until this signal equals `v` (§3.1). */
-	wait(v: number): Promise<void>;
 	/** Bit select: bits(i) or bits(hi, lo) (§2.1). */
 	bits(hi: number, lo?: number): Signal;
+	bits(field: string): Signal;
+	/** Override named bits, preserving the rest of the vector. */
+	with(values: Record<string, 0 | 1>): Signal;
+	/** Clear the selected named bits. */
+	without(mask: Record<string, 1>): Signal;
 }
 
 export interface OutputPort {
@@ -85,9 +88,22 @@ export declare function Fsm<T>(method: T, ctx?: unknown): T;
 export declare function Fsm(
 	options: FsmOptions,
 ): <T>(method: T, ctx?: unknown) => T;
-export declare function Input(width: Width): Signal;
+/** Group flat ports as `<handle>_<field>`; reusable as a parameter default. */
+export declare function Bundle<
+	T extends Record<string, Signal | OutputPort | DffReg | PushEnd | PopEnd>,
+>(ports: T): T;
+export declare function Input(
+	width: Width,
+	options?: { fields: Record<string, number> },
+): Signal;
 export declare function Output(width: Width): OutputPort;
 export declare function Const(width: number, value: number): Signal;
+/** A continuous combinational signal; inferred width and type, no storage (§2.4). */
+export declare function Wire(expr: Signal | number | boolean): Signal;
+/** Hold one state until the one-bit condition is true (§3.1). */
+export declare function Wait(
+	condition: Signal | number | boolean,
+): Promise<void>;
 /** `Select(sel, { KEY: v, ... }, dflt)`: one `case (sel)`; keys are members of sel's
  *  enum, or integer literals for a plain selector. `Select(1, { cond: v, ... }, dflt)`
  *  (or `ALWAYS_1`) is a priority `if / else if / else` over 1-bit condition names (§2.1). */
@@ -98,7 +114,11 @@ export declare function Select(
 ): Signal;
 export declare function Dff(
 	width: Width,
-	options?: { reset?: number | Signal; external?: boolean },
+	options?: {
+		reset?: number | Signal;
+		external?: boolean;
+		fields?: Record<string, number>;
+	},
 ): DffReg;
 export declare function PushPort(shape: Shape): PushEnd;
 export declare function PopPort(shape: Shape): PopEnd;
@@ -128,7 +148,7 @@ export declare function SvFunction(sig: {
  *  handler. `task` is a wait / push / pop, a sub-FSM call or another Escape, written
  *  without await. `c` is one named 1-bit signal or its negation and names the border
  *  `action.border.<c>` and the gate wire `esc_<c>`; name a compound condition first:
- *  `const abort = a | b;` (§3.7). */
+ *  `const abort = Wire(a | b);` (§3.7). */
 export declare function Escape<T>(
 	cond: Signal,
 	task: Promise<T> | T,
@@ -137,6 +157,8 @@ export declare function Escape<T>(
  *  members become `my_pkg::OP_IDLE` ... of `typedef enum ... op_e` (§2.8). */
 export declare function SvEnum(options: {
 	pkg: string;
+	/** Members are bit indices; DSL reads return masks, SV localparams hold indices. */
+	onehot?: boolean;
 	name?: string;
 	width?: number;
 	prefix?: string;

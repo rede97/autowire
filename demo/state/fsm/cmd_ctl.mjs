@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, Input, Output, PushPort, SvEnum } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, Input, Output, PushPort, SvEnum, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 /** Commands of the cmd channel. */
 @SvEnum({ pkg: "cmd_pkg", name: "cmd_e", prefix: "CMD" })
@@ -23,7 +23,7 @@ export class CmdCtl {
     sent = Output(Cmd),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       last.set(we ? Cmd.WRITE : Cmd.READ);
       Send: await cmd.push({ op: last.val, addr: 0x10 });
       sent.pulse(last.val);

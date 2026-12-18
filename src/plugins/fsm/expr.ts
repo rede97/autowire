@@ -124,7 +124,7 @@ type Val = Sig | { lit: bigint; node: Node };
 
 const isLit = (v: Val): v is { lit: bigint; node: Node } => "lit" in v;
 
-/** Non-negative integer literal (widths, indices, wait values). */
+/** Non-negative integer literal (widths, indices, reset values). */
 export function intLit(src: Src, node: Node | undefined, what: string): bigint {
 	if (node?.type !== "NumericLiteral")
 		return src.fail(node, `${what} must be an integer literal`);
@@ -143,7 +143,7 @@ export function widthLit(src: Src, node: Node | undefined): number {
 }
 
 /** Literal sized to `width`; errors when it does not fit. */
-export function sized(src: Src, node: Node, v: bigint, width: number): Sig {
+function sized(src: Src, node: Node, v: bigint, width: number): Sig {
 	if (v >= 1n << BigInt(width))
 		src.fail(node, `value ${v} does not fit in ${width} bit(s)`);
 	return constSig(width, v);
@@ -151,7 +151,7 @@ export function sized(src: Src, node: Node, v: bigint, width: number): Sig {
 
 /** `await` is a state; anything else awaited is an error (§3.1, §2.5). */
 export const AWAIT_IS_STATE =
-	"await marks a state: only await x.wait(v), x.push(v), x.pop() and a sub-FSM call (§3.1); a branch or loop condition is a plain signal expression, e.g. if (a & b) (§2.5)";
+	"await marks a state: use await Wait(condition), a handshake, a sub-FSM call, Caller or Escape (§3.1); a branch or loop condition is a plain signal expression, e.g. if (a & b) (§2.5)";
 
 /** Evaluate to a signal. `width` sizes a bare literal; `enum` requires a value of that type. */
 export function evalSig(
@@ -246,8 +246,14 @@ function evalVal(
 							node.property,
 							`${t.cls} has no member ${node.property.name} (${[...t.members.keys()].join(", ")})`,
 						);
+					const member = `${t.pkg}::${m.sv}`;
+					if (t.onehot) {
+						const value = 1n << m.value;
+						const text = `(${t.width}'h1 << ${member})`;
+						return { sv: { k: "atom", text, value }, width: t.width, value };
+					}
 					return {
-						sv: { k: "atom", text: `${t.pkg}::${m.sv}`, value: m.value },
+						sv: { k: "atom", text: member, value: m.value },
 						width: t.width,
 						enum: t,
 					};
@@ -261,6 +267,7 @@ function evalVal(
 					return {
 						sv: atom(valName(b)),
 						width: b.width,
+						fields: b.fields,
 						named: true,
 						enum: b.enum,
 					};
@@ -383,7 +390,13 @@ function bindingSig(cx: ExprCx, b: Binding, name: string, node: Node): Sig {
 	switch (b.k) {
 		case "input":
 			b.used = true;
-			return { sv: atom(b.name), width: b.width, named: true, enum: b.enum };
+			return {
+				sv: atom(b.name),
+				width: b.width,
+				named: true,
+				enum: b.enum,
+				fields: b.fields,
+			};
 		case "output":
 			return src.fail(
 				node,
@@ -405,7 +418,9 @@ function bindingSig(cx: ExprCx, b: Binding, name: string, node: Node): Sig {
 		case "iface":
 			return src.fail(
 				node,
-				`${name} is an interface; read its fields or call its methods (§2.6)`,
+				b.cls.k === "bundle"
+					? `${name} is a Bundle; read one of its fields (§2.9)`
+					: `${name} is an interface; read its fields or call its methods (§2.6)`,
 			);
 		case "caller":
 			return src.fail(
@@ -423,27 +438,79 @@ function bindingSig(cx: ExprCx, b: Binding, name: string, node: Node): Sig {
 	}
 }
 
+function fieldBit(src: Src, sig: Sig, name: string, node: Node): number {
+	const bit = sig.fields?.get(name);
+	if (bit === undefined) return src.fail(node, `unknown bit field ${name}`);
+	return bit;
+}
+
+/** Build full-width masks, preserving all unnamed bits, including above bit 31. */
+function updateFields(cx: ExprCx, node: MethodCall, clear: boolean): Sig {
+	const src: Src = cx.src;
+	const sig = evalSig(cx, node.callee.object);
+	const [obj] = node.arguments;
+	if (
+		node.arguments.length !== 1 ||
+		obj?.type !== "ObjectExpression" ||
+		!obj.properties.length
+	)
+		return src.fail(node, "expected one nonempty { field: 1, ... } object");
+	let set = 0n;
+	let unset = 0n;
+	for (const p of obj.properties) {
+		if (
+			p.type !== "ObjectProperty" ||
+			p.computed ||
+			p.key.type !== "Identifier"
+		)
+			return src.fail(p, "each bit update is field: 1 or field: 0");
+		const name = p.key.name;
+		const mask = 1n << BigInt(fieldBit(src, sig, name, p.key));
+		if ((set | unset) & mask) src.fail(p, `bit field ${name} is updated twice`);
+		const value = intLit(src, p.value, "bit value");
+		if (clear && value !== 1n)
+			src.fail(p, "without selects bits to clear with field: 1");
+		if (value > 1n) src.fail(p, "bit value must be 0 or 1");
+		if (clear || !value) unset |= mask;
+		else set |= mask;
+	}
+	const { width, fields } = sig;
+	let sv = sig.sv;
+	if (unset)
+		sv = {
+			k: "bin",
+			op: "&",
+			l: sv,
+			r: lit(width, BigInt.asUintN(width, ~unset)),
+		};
+	if (set) sv = { k: "bin", op: "|", l: sv, r: lit(width, set) };
+	return { sv, width, fields };
+}
+
 function call(
 	cx: ExprCx,
 	node: Expression & { type: "CallExpression" },
 	hint?: number,
 ): Sig {
 	const src: Src = cx.src;
-	if (
-		node.callee.type === "Identifier" &&
-		cx.builtin(node.callee.name) === "Const"
-	) {
+	const kind =
+		node.callee.type === "Identifier"
+			? cx.builtin(node.callee.name)
+			: undefined;
+	if (kind === "Wire")
+		src.fail(
+			node,
+			"Wire is a declaration: write const name = Wire(expr) or use the expression directly",
+		);
+	if (kind === "Wait") src.fail(node, AWAIT_IS_STATE);
+	if (kind === "Const") {
 		const [w, v] = node.arguments;
 		if (node.arguments.length !== 2)
 			src.fail(node, "Const(N, v) takes two arguments");
 		const width = widthLit(src, w);
 		return sized(src, v as Node, intLit(src, v, "Const value"), width);
 	}
-	if (
-		node.callee.type === "Identifier" &&
-		cx.builtin(node.callee.name) === "Select"
-	)
-		return select(cx, node, hint);
+	if (kind === "Select") return select(cx, node, hint);
 	const callee = node.callee;
 	if (
 		callee.type === "MemberExpression" &&
@@ -473,18 +540,26 @@ function call(
 			return cx.userCall(pkg, callee.property.name, args, node);
 		}
 	}
+	if (
+		(isMethodCall(node, "with") || isMethodCall(node, "without")) &&
+		cx.ref(node.callee.object)?.k !== "iface"
+	)
+		return updateFields(cx, node, node.callee.property.name === "without");
 	if (isMethodCall(node, "bits")) {
 		const obj = evalVal(cx, node.callee.object as Expression);
 		if (isLit(obj) || !obj.named)
 			src.fail(
 				node,
-				"bits() selects from a named signal: a port, a const, or a Dff .val",
+				"bits() selects from a named signal: an Input, a Wire, or a Dff .val",
 			);
 		if (obj.enum) src.fail(node, NO_ENUM_OP);
 		const args = node.arguments;
 		if (args.length < 1 || args.length > 2)
 			src.fail(node, "bits(i) or bits(hi, lo)");
-		const hi = Number(intLit(src, args[0], "bit index"));
+		const hi =
+			args.length === 1 && args[0]?.type === "StringLiteral"
+				? fieldBit(src, obj, args[0].value, args[0])
+				: Number(intLit(src, args[0], "bit index"));
 		const lo =
 			args.length === 2 ? Number(intLit(src, args[1], "bit index")) : hi;
 		if (!(obj.width > hi && hi >= lo && lo >= 0))
@@ -492,6 +567,8 @@ function call(
 				node,
 				`bits(${hi}, ${lo}) is out of range for ${obj.width} bits`,
 			);
+		if (obj.width === 1 && args[0]?.type === "StringLiteral")
+			return { sv: obj.sv, width: 1 };
 		const base = svText(obj.sv);
 		return {
 			sv: atom(args.length === 2 ? `${base}[${hi}:${lo}]` : `${base}[${hi}]`),
@@ -538,7 +615,7 @@ function select(
 			)
 				return src.fail(
 					p,
-					"a Select(1, ...) arm is condition_name: value; name a compound condition with const first",
+					"a Select(1, ...) arm is condition_name: value; name a compound condition with Wire first",
 				);
 			const key = p.key.name;
 			if (keys.has(key)) src.fail(p.key, `Select key ${key} appears twice`);

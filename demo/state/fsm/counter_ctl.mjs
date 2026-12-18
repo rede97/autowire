@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, Input, Output } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 /** Counter control blocks. */
 @FsmGroup
@@ -17,10 +17,10 @@ export class CounterCtl {
     active = Dff(1),
   }) {
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       cnt_clr.pulse();
       active.set(1);
-      Run:  await stop.wait(1);   // active stays high here
+      Run:  await Wait(stop);     // active stays high here
       active.set(0);
     }
   }

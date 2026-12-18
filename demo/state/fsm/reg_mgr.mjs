@@ -1,4 +1,4 @@
-import { Caller, Dff, Fsm, FsmGroup, Input, Output } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Caller, Dff, Fsm, FsmGroup, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 @FsmGroup
 export class RegMgr {
@@ -27,7 +27,7 @@ export class RegMgr {
     });
     let v;
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       Rd: v = await reg.call({ addr: 0x10, wdata: 0, we: 0 });
       status.set(v);
       Wr: await reg.call({ addr: 0x14, wdata: status.val, we: 1 });
@@ -53,7 +53,7 @@ export class RegMgr {
     bus_we.pulse(we);
     bus_addr.pulse(addr);
     bus_wdata.pulse(wdata);
-    Wait: await bus_ack.wait(1);
+    Wait: await Wait(bus_ack);
     return bus_rdata;
   }
 }

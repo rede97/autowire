@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, FsmPort, Input, Output } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, FsmPort, Input, Output, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 /** Register read port: a request pulse with the address, then data with ack. */
 @FsmPort
@@ -19,7 +19,7 @@ export class RdPort {
   /** Read one word: one state waiting for ack; the data is the result. */
   async read(a) {
     this.issue(a);
-    Wait: await this.ack.wait(1);
+    Wait: await Wait(this.ack);
     return this.data;
   }
 }
@@ -41,7 +41,7 @@ export class CfgLoad {
     let a;
     let b;
     while (true) {
-      IDLE: await go.wait(1);
+      IDLE: await Wait(go);
       Lo: a = await rd.read(0x10);
       lo.set(a);
       Hi: b = await rd.read(0x14);

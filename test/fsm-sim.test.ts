@@ -28,6 +28,7 @@ const DEMOS = [
 	"reg_mgr",
 	"escape_ctl",
 	"cmd_ctl",
+	"reply_ctl",
 ];
 const USER_PKGS = [join(demo, "rtl/dump_pkg.sv")];
 
@@ -43,20 +44,20 @@ async edges({
   halt = Output(1),
   seen_wr = Dff(1, { external: true }),
 }) {
-  const wr = (cmd.bits(7, 4) === 0xa) & (cmd.bits(3, 0) !== 0);
+  const wr = Wire((cmd.bits(7, 4) === 0xa) & (cmd.bits(3, 0) !== 0));
   const seen = Dff(1, { reset: 1 });
   while (true) {
-    IDLE: await go.wait(1);
+    IDLE: await Wait(go);
     if (wr) {
       mode.set(cmd.bits(3, 0));
-      Busy: await (mode.val === 9).wait(0);
+      Busy: await Wait(!(mode.val === 9));
       seen.set(0);
     } else {
       mode.set(5);
       if (seen.val) continue;
       halt.pulse();
       seen_wr.set(1);
-      FATAL: await ALWAYS_0.wait(1);
+      FATAL: await Wait(ALWAYS_0);
     }
   }
 }`;
@@ -73,8 +74,8 @@ class G {
     n = Output(3),
   }) {
     while (true) {
-      S: await (op === Op.GO).wait(1);
-      T: await (op === Op.STOP).wait(1);
+      S: await Wait(op === Op.GO);
+      T: await Wait(op === Op.STOP);
       o.pulse(Op.STOP);
       n.pulse(5);
     }
@@ -101,16 +102,16 @@ async esc_one({
     TAKE: r = await Escape(halt, Escape(stop, q.pop()));
     if (halt) {
       halted.pulse();
-      HALT: await halt.wait(0);
+      HALT: await Wait(!halt);
     } else if (stop) {
       stopped.pulse();
-      STOP: await stop.wait(0);
+      STOP: await Wait(!stop);
     } else {
       v.set(r);
       SEND: await Escape(stop, s.push(v.val));
       if (stop) {
         stopped.pulse();
-        SEND_STOP: await stop.wait(0);
+        SEND_STOP: await Wait(!stop);
       }
     }
   }
@@ -163,6 +164,7 @@ describe("verilator", () => {
 		["phy_mon", "phy_ctl", "phy_mon", ""],
 		["esc_one", "", "esc_one", ""],
 		["cmd_post", "cmd_ctl", "cmd_post", ""],
+		["reply_ctl", "reply_ctl", "reply_ctl", ""],
 	] as const)
 		verilatorTest(
 			`${top}: cycle behavior`,

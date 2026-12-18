@@ -1,6 +1,6 @@
 // Data model shared by the fsm compiler passes (front end → CFG → emit).
 
-import type { ClassDeclaration, ClassMethod, Node } from "@babel/types";
+import type { ClassMethod, Node } from "@babel/types";
 import type { Src } from "./source.ts";
 
 /** SV expression tree. Printing adds parentheses (see svText). */
@@ -24,25 +24,26 @@ export type Key = number[];
 export interface Sig {
 	sv: Sv;
 	width: number;
+	fields?: Map<string, number>;
 	value?: bigint;
-	/** Named signal (port, wire, Dff val): bits() may select from it. */
-	named?: boolean;
+	/** bits() may select from named signals. A user call already has a shared wire. */
+	named?: boolean | "call";
 	/** A value of an @SvEnum type: only compares (===, !==) and selects (?:). */
 	enum?: EnumType;
 }
 
-/** `@SvEnum({ pkg, name, width, prefix }) class C { static M = v; ... }`: an SV enum
- *  typedef the file's output declares in package `pkg` (§2.8). */
+/** `@SvEnum`: an SV enum typedef or a set of one-hot bit indices in `pkg` (§2.8). */
 export interface EnumType {
 	/** JS class name. */
 	cls: string;
-	/** SV typedef name. */
+	/** SV typedef name (unused for one-hot kinds). */
 	name: string;
 	pkg: string;
 	width: number;
-	/** JS member → SV enum member and value, declaration order. */
+	onehot: boolean;
+	/** JS member → SV name and declared value (bit index for onehot), in order. */
 	members: Map<string, { sv: string; value: bigint }>;
-	/** The class doc comment, copied above the SV typedef (§2.8). */
+	/** The class doc comment, copied above the SV declarations (§2.8). */
 	comment: string[];
 	node: Node;
 	src: Src;
@@ -60,6 +61,7 @@ export interface InputPort {
 	k: "input";
 	name: string;
 	width: number;
+	fields?: Map<string, number>;
 	enum?: EnumType;
 	node: Node;
 	used: boolean;
@@ -83,6 +85,7 @@ export interface DffReg {
 	k: "dff";
 	name: string;
 	width: number;
+	fields?: Map<string, number>;
 	enum?: EnumType;
 	reset: bigint;
 	/** port: ff_<name> block drives the output port; external: _set/_next/_val
@@ -165,7 +168,7 @@ export interface CallerBinding {
 	node: Node;
 }
 
-/** `x = new C(args)` with C an @FsmPort class: its fields, flattened to <x>_<field>. */
+/** One @FsmPort or Bundle parameter; each use owns fresh <name>_<field> ports. */
 export interface Iface {
 	k: "iface";
 	name: string;
@@ -175,7 +178,7 @@ export interface Iface {
 	node: Node;
 }
 
-/** `const c = <combinational expression>`: logic c; assign c = ...; */
+/** `const c = Wire(expr)`: logic c; assign c = ...; */
 export interface Wire {
 	name: string;
 	width: number;
@@ -450,21 +453,19 @@ export interface SvPkg {
 	fns: Map<string, SvFn>;
 }
 
-/** A field of an @FsmPort class: `this.f = Kind(args)` in its constructor. */
+/** An uninstantiated field: `this.f = Kind(args)` or `f: Kind(args)`. */
 export interface IfaceField {
-	name: string;
 	kind: string;
 	args: Node[];
-	node: Node;
 }
 
-/** `@FsmPort class C { constructor(n) { this.f = Input(n); ... } m() { ... } }` (§2.6). */
+/** An @FsmPort class or a Bundle (fields only, no constructor parameters or methods). */
 export interface IfaceClass {
+	k: "class" | "bundle";
 	name: string;
 	unit: Unit;
-	node: ClassDeclaration;
 	params: string[];
-	fields: IfaceField[];
+	fields: Map<string, IfaceField>;
 	methods: Map<string, ClassMethod>;
 }
 
@@ -503,7 +504,7 @@ export interface Unit {
 	builtins: Map<string, string>;
 	/** SV packages by local name (declared here or imported) (§2.3). */
 	packages: Map<string, SvPkg>;
-	/** @FsmPort classes by local name. */
+	/** @FsmPort classes and Bundle consts by local name. */
 	ifaces: Map<string, IfaceClass>;
 	/** @SvEnum classes by local name, imported ones included. */
 	enums: Map<string, EnumType>;

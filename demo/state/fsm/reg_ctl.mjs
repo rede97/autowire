@@ -1,4 +1,4 @@
-import { Dff, Fsm, FsmGroup, Input } from "../.autowire/dsl/fsm/dsl.mjs";
+import { Dff, Fsm, FsmGroup, Input, Wait } from "../.autowire/dsl/fsm/dsl.mjs";
 
 @FsmGroup
 export class RegCtl {
@@ -10,9 +10,9 @@ export class RegCtl {
     mode = Dff(8, { external: true }),
   }) {
     while (true) {
-      IDLE:  await go.wait(1);
+      IDLE:  await Wait(go);
       mode.set(0x5a);
-      Check: await (mode.val === 0x5a).wait(1);
+      Check: await Wait(mode.val === 0x5a);
     }
   }
 }
